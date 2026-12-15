@@ -102,6 +102,7 @@ import java.util.concurrent.TimeUnit;
 public class Media3PlaybackService extends MediaLibraryService {
     private static final String TAG = "M3PlaybackService";
     private static final long POSITION_SAVE_INTERVAL_MS = 5000;
+    private static final long INITIAL_START_BOUNDARY_MS = 500;
     private ExoPlayer exoPlayer;
     private Player player;
     private MediaLibrarySession mediaSession;
@@ -306,6 +307,7 @@ public class Media3PlaybackService extends MediaLibraryService {
                 handleSeek(positionMs);
                 EventBus.getDefault().post(
                         new PlaybackPositionEvent((int) positionMs, (int) player.getDuration()));
+                updateChapterArtwork();
             }
 
             @Override
@@ -639,7 +641,7 @@ public class Media3PlaybackService extends MediaLibraryService {
                                         skipOccurrences, position, skipDecisionState)
                                         && SkipUtils.skipEndingIfNecessary(
                                                 this, currentPlayable, position, duration, speed)) {
-                                    handlePlaybackEnded();
+                                    player.seekTo(player.getDuration());
                                 }
                             }
                             updateChapterArtwork();
@@ -794,9 +796,22 @@ public class Media3PlaybackService extends MediaLibraryService {
             return;
         }
         skipOccurrences = snapshot.occurrences;
-        SkipPlaybackDecision.updateOccurrences(skipOccurrences, player.getCurrentPosition(), skipDecisionState);
+        long position = player.getCurrentPosition();
+        long discoveryPosition = isAtInitialStartBoundary(playbackStartPosition, previousSkipPosition, position)
+                ? 0 : position;
+        SkipPlaybackDecision.updateOccurrences(skipOccurrences, discoveryPosition, skipDecisionState);
+        if (player.isPlaying()) {
+            applySkipDecision();
+        }
     }
 
+    static boolean isAtInitialStartBoundary(long playbackStartPosition, long previousSkipPosition,
+                                            long currentPosition) {
+        return playbackStartPosition == 0 && previousSkipPosition < 0
+                && currentPosition >= 0 && currentPosition <= INITIAL_START_BOUNDARY_MS;
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
     private void applySkipDecision() {
         if (currentPlayable == null || player == null || !player.isPlaying()
                 || !isCurrentSkipSource(currentPlayable)) {
@@ -810,7 +825,20 @@ public class Media3PlaybackService extends MediaLibraryService {
             previousSkipPosition = decision.targetMs;
             seekInternally(decision.targetMs);
         } else if (decision.action == SkipPlaybackDecision.Action.FINISH) {
-            handlePlaybackEnded();
+            finishForSkip();
+        }
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private void finishForSkip() {
+        finishPlaybackForSkip(this::saveCurrentPosition, this::handlePlaybackEnded, player);
+    }
+
+    static void finishPlaybackForSkip(Runnable savePosition, Runnable handleEnded, @Nullable Player player) {
+        savePosition.run();
+        handleEnded.run();
+        if (player != null) {
+            player.pause();
         }
     }
 

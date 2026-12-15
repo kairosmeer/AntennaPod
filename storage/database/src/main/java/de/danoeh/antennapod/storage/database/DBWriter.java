@@ -184,6 +184,7 @@ public class DBWriter {
             }
 
             deleteFeedItemsSynchronous(context, feed.getItems());
+            removeSkipRulesForFeed(context, feedId);
 
             // delete feed
             PodDBAdapter adapter = PodDBAdapter.getInstance();
@@ -270,6 +271,17 @@ public class DBWriter {
                         String.valueOf(media.getItem().getId()));
             } catch (RuntimeException error) {
                 Log.w(TAG, "Unable to remove audio skip analysis", error);
+            }
+        }
+    }
+
+    private static void removeSkipRulesForFeed(@NonNull Context context, long feedId) {
+        SkipAnalysisScheduler scheduler = SkipAnalysisScheduler.get();
+        if (scheduler != null) {
+            try {
+                scheduler.removeFeed(context, String.valueOf(feedId));
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Unable to remove audio skip rules", error);
             }
         }
     }

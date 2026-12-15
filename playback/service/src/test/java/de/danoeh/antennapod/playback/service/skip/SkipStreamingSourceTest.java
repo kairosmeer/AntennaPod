@@ -1148,6 +1148,73 @@ public class SkipStreamingSourceTest {
     }
 
     @Test
+    public void releaseDoesNotBlockOnStuckNetworkOpen() throws Exception {
+        CountDownLatch inOpen = new CountDownLatch(1);
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        CountDownLatch closeCalled = new CountDownLatch(1);
+        DataSource stuckUpstream = new DataSource() {
+            @Override
+            public void addTransferListener(TransferListener transferListener) {
+            }
+
+            @Override
+            public long open(DataSpec dataSpec) throws IOException {
+                inOpen.countDown();
+                try {
+                    releaseOpen.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException expected) {
+                }
+                throw new IOException("aborted");
+            }
+
+            @Override
+            public int read(byte[] buffer, int offset, int length) {
+                return -1;
+            }
+
+            @Override
+            public Uri getUri() {
+                return Uri.parse("https://example.com/stuck.mp3");
+            }
+
+            @Override
+            public Map<String, List<String>> getResponseHeaders() {
+                return Collections.emptyMap();
+            }
+
+            @Override
+            public void close() {
+                closeCalled.countDown();
+            }
+        };
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/stuck.mp3"), () -> stuckUpstream);
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), 65_536));
+        SkipStreamingSource.CachedMediaDataSource source = SkipStreamingSource.open(registration.uri, true);
+        Thread reader = new Thread(() -> {
+            try {
+                source.readAt(0, new byte[64], 0, 64);
+            } catch (IOException expected) {
+            }
+        });
+        reader.start();
+        try {
+            assertTrue(inOpen.await(2, TimeUnit.SECONDS));
+            long startNs = System.nanoTime();
+            SkipStreamingSource.release(cache);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            assertTrue("Expected release to return without waiting for stuck network open, took " + elapsedMs + "ms",
+                    elapsedMs < 500);
+            assertTrue(closeCalled.await(1, TimeUnit.SECONDS));
+        } finally {
+            releaseOpen.countDown();
+            reader.join(2_000);
+            source.close();
+        }
+    }
+
+    @Test
     public void waveformStreamRangeRejectionFailsCleanly() throws Exception {
         SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
                 Uri.parse("https://example.com/no-range.mp3"), () -> new DataSource() {

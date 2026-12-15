@@ -16,4 +16,11 @@ public abstract class SkipAnalysisScheduler {
     public abstract void enqueue(Context context, long mediaId);
 
     public abstract void remove(Context context, long mediaId, String feedId, String episodeId);
+
+    public boolean hasEnabledRules(Context context, String feedId) {
+        return true;
+    }
+
+    public void removeFeed(Context context, String feedId) {
+    }
 }

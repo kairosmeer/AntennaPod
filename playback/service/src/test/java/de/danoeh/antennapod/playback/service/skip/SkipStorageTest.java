@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.UUID;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -113,5 +114,76 @@ public class SkipStorageTest {
                 Collections.singletonList(new SkipCoverage(0, 30_000)), Collections.emptyList()));
         cache.delete(feedId, "episode");
         assertNull(cache.read(feedId, "episode"));
+    }
+
+    @Test
+    public void cachePreservesRequestedDurationAndDefaultsWhenMissing() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        File root = new File(context.getCacheDir(), "skip-storage-test-" + UUID.randomUUID());
+        SkipAnalysisCache cache = new SkipAnalysisCache(root);
+        String feedId = UUID.randomUUID().toString();
+        SkipAnalysisCache.Entry entry = new SkipAnalysisCache.Entry("source:1:1", 3, 99_712, 100_000, true,
+                Collections.singletonList(new SkipCoverage(0, 99_712)), Collections.emptyList());
+        cache.write(feedId, "ep1", entry);
+        SkipAnalysisCache.Entry restored = cache.read(feedId, "ep1");
+        assertEquals(99_712, restored.durationMs);
+        assertEquals(100_000, restored.requestedDurationMs);
+        assertTrue(restored.reachedEof);
+
+        File legacyFile = new File(new File(root, "skip-analysis"),
+                SkipStorageKey.digest(feedId + "\nlegacy") + ".json");
+        try (FileOutputStream output = new FileOutputStream(legacyFile)) {
+            String legacyJson = "{\"version\":4,\"sourceIdentity\":\"source:1:1\",\"rulesRevision\":3,"
+                    + "\"durationMs\":50000,\"coverage\":[[0,50000]],\"hits\":[]}";
+            output.write(legacyJson.getBytes(StandardCharsets.UTF_8));
+        }
+        SkipAnalysisCache.Entry legacy = cache.read(feedId, "legacy");
+        assertEquals(50_000, legacy.durationMs);
+        assertEquals(50_000, legacy.requestedDurationMs);
+        assertFalse(legacy.reachedEof);
+    }
+
+    @Test
+    public void ruleStoreCanDeleteFeedFile() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipRuleStore store = new SkipRuleStore(context);
+        String feedId = UUID.randomUUID().toString();
+        store.write(feedId, new SkipRuleStore.RuleSet(2, Collections.emptyList()));
+        File file = new File(new File(context.getFilesDir(), "skip-rules"),
+                SkipStorageKey.digest(feedId) + ".json");
+        assertTrue(file.exists());
+        store.delete(feedId);
+        assertFalse(file.exists());
+        assertEquals(0, store.read(feedId).revision);
+    }
+
+    @Test
+    public void cacheEvictsOldestFilesByLastModifiedWhenExceedingLimit() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        File root = new File(context.getCacheDir(), "skip-evict-test-" + UUID.randomUUID());
+        SkipAnalysisCache cache = new SkipAnalysisCache(root, 3);
+        String feedId = UUID.randomUUID().toString();
+        SkipAnalysisCache.Entry entry = new SkipAnalysisCache.Entry("source", 1, 10_000,
+                Collections.singletonList(new SkipCoverage(0, 10_000)), Collections.emptyList());
+
+        File dir = new File(root, "skip-analysis");
+        cache.write(feedId, "ep1", entry);
+        File file1 = new File(dir, SkipStorageKey.digest(feedId + "\nep1") + ".json");
+        assertTrue(file1.setLastModified(1_000L));
+
+        cache.write(feedId, "ep2", entry);
+        File file2 = new File(dir, SkipStorageKey.digest(feedId + "\nep2") + ".json");
+        assertTrue(file2.setLastModified(2_000L));
+
+        cache.write(feedId, "ep3", entry);
+        File file3 = new File(dir, SkipStorageKey.digest(feedId + "\nep3") + ".json");
+        assertTrue(file3.setLastModified(3_000L));
+
+        cache.write(feedId, "ep4", entry);
+
+        assertNull(cache.read(feedId, "ep1"));
+        assertTrue(cache.read(feedId, "ep2") != null);
+        assertTrue(cache.read(feedId, "ep3") != null);
+        assertTrue(cache.read(feedId, "ep4") != null);
     }
 }

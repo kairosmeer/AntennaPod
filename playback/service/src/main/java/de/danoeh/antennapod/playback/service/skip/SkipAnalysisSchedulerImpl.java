@@ -8,7 +8,9 @@ import androidx.work.ExistingWorkPolicy;
 import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkManager;
 
+import de.danoeh.antennapod.model.feed.FeedMedia;
 import de.danoeh.antennapod.playback.base.SkipAnalysisScheduler;
+import de.danoeh.antennapod.storage.database.DBReader;
 
 import java.util.concurrent.TimeUnit;
 
@@ -17,6 +19,11 @@ public class SkipAnalysisSchedulerImpl extends SkipAnalysisScheduler {
 
     @Override
     public void enqueue(Context context, long mediaId) {
+        FeedMedia media = DBReader.getFeedMedia(mediaId);
+        if (media != null && media.getItem() != null && media.getItem().getFeed() != null
+                && !hasEnabledRules(context, String.valueOf(media.getItem().getFeed().getId()))) {
+            return;
+        }
         SkipAnalysisWorker.clearRetryCounts(context, mediaId);
         OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(SkipAnalysisWorker.class)
                 .setInputData(new Data.Builder()
@@ -33,5 +40,15 @@ public class SkipAnalysisSchedulerImpl extends SkipAnalysisScheduler {
         WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME_PREFIX + mediaId);
         SkipAnalysisWorker.clearRetryCounts(context, mediaId);
         SkipManager.getInstance(context).removeAnalysis(feedId, episodeId);
+    }
+
+    @Override
+    public boolean hasEnabledRules(Context context, String feedId) {
+        return SkipManager.getInstance(context).hasEnabledRules(feedId);
+    }
+
+    @Override
+    public void removeFeed(Context context, String feedId) {
+        SkipManager.getInstance(context).deleteRulesForFeed(feedId);
     }
 }

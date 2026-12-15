@@ -2,6 +2,7 @@ package de.danoeh.antennapod.playback.service;
 
 import android.net.Uri;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.Player;
 import de.danoeh.antennapod.model.feed.FeedMedia;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisSnapshot;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisStatus;
@@ -9,11 +10,17 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @RunWith(RobolectricTestRunner.class)
@@ -39,6 +46,33 @@ public class Media3PlaybackServiceSkipOwnershipTest {
         assertFalse(Media3PlaybackService.matchesSnapshotSource(source, staleReady));
         assertTrue(Media3PlaybackService.matchesSnapshotSource(source,
                 snapshot(SkipAnalysisStatus.WINDOW_READY, source.toString())));
+    }
+
+    @Test
+    public void initialStartBoundaryOnlyAppliesAtFreshZeroStart() {
+        assertTrue(Media3PlaybackService.isAtInitialStartBoundary(0, -1, 0));
+        assertTrue(Media3PlaybackService.isAtInitialStartBoundary(0, -1, 120));
+        assertFalse(Media3PlaybackService.isAtInitialStartBoundary(5_000, -1, 5_000));
+        assertFalse(Media3PlaybackService.isAtInitialStartBoundary(0, 100, 150));
+        assertFalse(Media3PlaybackService.isAtInitialStartBoundary(0, -1, 2_000));
+    }
+
+    @Test
+    public void finishPlaybackForSkipSavesPositionHandlesEndAndPausesImmediately() {
+        List<String> order = new ArrayList<>();
+        Player player = mock(Player.class);
+        doAnswer(invocation -> {
+            order.add("pause");
+            return null;
+        }).when(player).pause();
+
+        Media3PlaybackService.finishPlaybackForSkip(
+                () -> order.add("save"),
+                () -> order.add("end"),
+                player);
+
+        assertEquals(Arrays.asList("save", "end", "pause"), order);
+        verify(player).pause();
     }
 
     private static SkipAnalysisSnapshot snapshot(SkipAnalysisStatus status, String identity) {

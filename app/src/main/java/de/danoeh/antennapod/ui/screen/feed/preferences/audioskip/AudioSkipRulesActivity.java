@@ -719,7 +719,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         long fallback = fixedFallback ? parseDuration(missingDurationInput.getText().toString()) : 0;
         long first = parseDuration(firstInput.getText().toString());
         long last = parseDuration(lastInput.getText().toString());
-        if (type == SkipRule.Type.BETWEEN && (min < 0 || max < 0 || min > max)) {
+        if (type == SkipRule.Type.BETWEEN && !isValidBetweenRange(min, max)) {
             return invalid(R.string.audio_skip_validation_range, showValidation);
         }
         if (type == SkipRule.Type.BETWEEN && missingInput.getSelectedItemPosition() == 1
@@ -757,7 +757,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         long min = type == SkipRule.Type.BETWEEN
                 ? nonnegative(parseDuration(minInput.getText().toString())) : 0;
         long max = type == SkipRule.Type.BETWEEN
-                ? Math.max(min, nonnegative(parseDuration(maxInput.getText().toString()))) : 0;
+                ? normalizeBetweenMaxForState(min, nonnegative(parseDuration(maxInput.getText().toString()))) : 0;
         boolean useStartAsEnd = type == SkipRule.Type.BETWEEN && useStartAsEndInput.isChecked();
         boolean fixedFallback = type == SkipRule.Type.BETWEEN
                 && missingInput.getSelectedItemPosition() == 1;
@@ -770,6 +770,14 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
                 nonnegative(parseDuration(firstInput.getText().toString())),
                 nonnegative(parseDuration(lastInput.getText().toString())), draft.samples)
                 .withUseStartAsEnd(useStartAsEnd);
+    }
+
+    static boolean isValidBetweenRange(long minMs, long maxMs) {
+        return minMs >= 0 && maxMs >= 0 && (maxMs == 0 || minMs <= maxMs);
+    }
+
+    static long normalizeBetweenMaxForState(long minMs, long parsedMaxMs) {
+        return parsedMaxMs > 0 ? Math.max(minMs, parsedMaxMs) : 0;
     }
 
     private SkipRule invalid(int message, boolean showValidation) {

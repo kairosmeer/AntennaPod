@@ -69,6 +69,17 @@ final class SkipRuleStore {
         atomicWrite(fileFor(feedId), object.toString());
     }
 
+    synchronized void delete(String feedId) throws IOException {
+        File file = fileFor(feedId);
+        File temporary = new File(file.getPath() + ".tmp");
+        if (temporary.exists() && !temporary.delete()) {
+            throw new IOException("Cannot delete skip rules");
+        }
+        if (file.exists() && !file.delete()) {
+            throw new IOException("Cannot delete skip rules");
+        }
+    }
+
     private static JSONObject writeRule(SkipRule rule) throws JSONException {
         JSONObject object = new JSONObject();
         object.put("id", rule.id);

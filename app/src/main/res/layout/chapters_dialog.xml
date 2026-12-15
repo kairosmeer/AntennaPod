@@ -8,31 +8,23 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
-        <androidx.core.widget.NestedScrollView
-            android:id="@+id/chaptersScroll"
+        <de.danoeh.antennapod.ui.episodeslist.EpisodeItemListRecyclerView
+            android:id="@+id/recyclerView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:fillViewport="true">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
-
-                <include layout="@layout/skip_analysis_section" />
-
-                <de.danoeh.antennapod.ui.episodeslist.EpisodeItemListRecyclerView
-                    android:id="@+id/recyclerView"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:nestedScrollingEnabled="false"
-                    android:paddingHorizontal="@dimen/additional_horizontal_spacing" />
-
-            </LinearLayout>
-
-        </androidx.core.widget.NestedScrollView>
+            android:paddingHorizontal="@dimen/additional_horizontal_spacing" />
 
     </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+    <TextView
+        android:id="@+id/emptyView"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center"
+        android:padding="24dp"
+        android:text="@string/no_chapters_label"
+        android:visibility="gone" />
 
     <ProgressBar
         android:id="@+id/progLoading"

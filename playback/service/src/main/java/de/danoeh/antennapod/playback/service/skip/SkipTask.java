@@ -4,10 +4,29 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class SkipTask {
+    interface CancelAction {
+        boolean cancel();
+    }
+
     private final AtomicBoolean cancelled = new AtomicBoolean();
+    private final SkipTask delegate;
+    private final CancelAction cancelAction;
     private volatile Future<?> future;
     private volatile Runnable cancellationListener;
     private volatile boolean complete;
+
+    SkipTask() {
+        this(null, null);
+    }
+
+    private SkipTask(SkipTask delegate, CancelAction cancelAction) {
+        this.delegate = delegate;
+        this.cancelAction = cancelAction;
+    }
+
+    static SkipTask scoped(SkipTask target, CancelAction action) {
+        return new SkipTask(target, action);
+    }
 
     void attach(Future<?> taskFuture) {
         future = taskFuture;
@@ -21,6 +40,10 @@ public final class SkipTask {
     }
 
     public boolean cancel() {
+        if (delegate != null) {
+            cancelled.set(true);
+            return cancelAction != null && cancelAction.cancel();
+        }
         if (cancelled.compareAndSet(false, true)) {
             Runnable listener = cancellationListener;
             if (listener != null) {
@@ -39,10 +62,16 @@ public final class SkipTask {
     }
 
     public boolean isCancelled() {
+        if (delegate != null) {
+            return cancelled.get() || delegate.isCancelled();
+        }
         return cancelled.get() || (future != null && future.isCancelled());
     }
 
     public boolean isDone() {
+        if (delegate != null) {
+            return cancelled.get() || delegate.isDone();
+        }
         return complete || isCancelled();
     }
 

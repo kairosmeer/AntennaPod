@@ -15,9 +15,19 @@ import java.util.List;
 
 final class SkipAnalysisCache {
     private static final int VERSION = 4;
+    static final int DEFAULT_MAX_ENTRIES = 200;
     private final File directory;
+    private final int maxEntries;
 
     SkipAnalysisCache(File cacheDirectory) {
+        this(cacheDirectory, DEFAULT_MAX_ENTRIES);
+    }
+
+    SkipAnalysisCache(File cacheDirectory, int maxEntries) {
+        if (maxEntries <= 0) {
+            throw new IllegalArgumentException("Max cache entries must be positive");
+        }
+        this.maxEntries = maxEntries;
         directory = new File(cacheDirectory, "skip-analysis");
         if (!directory.exists() && !directory.mkdirs()) {
             throw new IllegalStateException("Cannot create skip analysis directory");
@@ -38,6 +48,11 @@ final class SkipAnalysisCache {
             if (durationMs <= 0) {
                 return null;
             }
+            long requestedDurationMs = object.optLong("requestedDurationMs", durationMs);
+            if (requestedDurationMs <= 0) {
+                requestedDurationMs = durationMs;
+            }
+            boolean reachedEof = object.optBoolean("eof", durationMs < requestedDurationMs);
             List<SkipCoverage> coverage = new ArrayList<>();
             JSONArray coverageArray = object.optJSONArray("coverage");
             if (coverageArray != null) {
@@ -63,7 +78,7 @@ final class SkipAnalysisCache {
                 }
             }
             return new Entry(object.optString("sourceIdentity", null), object.optLong("rulesRevision", 0),
-                    object.optLong("durationMs", 0), coverage, hits);
+                    durationMs, requestedDurationMs, reachedEof, coverage, hits);
         } catch (JSONException | RuntimeException error) {
             throw new IOException("Cannot read skip analysis cache", error);
         }
@@ -78,6 +93,8 @@ final class SkipAnalysisCache {
             object.put("sourceIdentity", entry.sourceIdentity);
             object.put("rulesRevision", entry.rulesRevision);
             object.put("durationMs", entry.durationMs);
+            object.put("requestedDurationMs", entry.requestedDurationMs);
+            object.put("eof", entry.reachedEof);
             for (SkipCoverage range : entry.coverage) {
                 JSONArray values = new JSONArray();
                 values.put(range.startMs);
@@ -98,7 +115,38 @@ final class SkipAnalysisCache {
         } catch (JSONException error) {
             throw new IOException("Cannot write skip analysis cache", error);
         }
-        atomicWrite(fileFor(feedId, episodeId), object.toString());
+        File target = fileFor(feedId, episodeId);
+        atomicWrite(target, object.toString());
+        evictOverflow(target);
+    }
+
+    private void evictOverflow(File protectedFile) {
+        File[] files = directory.listFiles();
+        if (files == null || files.length <= maxEntries) {
+            return;
+        }
+        List<File> cacheFiles = new ArrayList<>();
+        for (File candidate : files) {
+            if (candidate.isFile() && candidate.getName().endsWith(".json")) {
+                cacheFiles.add(candidate);
+            }
+        }
+        if (cacheFiles.size() <= maxEntries) {
+            return;
+        }
+        Collections.sort(cacheFiles, (first, second) -> Long.compare(first.lastModified(), second.lastModified()));
+        int toDelete = cacheFiles.size() - maxEntries;
+        for (File candidate : cacheFiles) {
+            if (toDelete <= 0) {
+                break;
+            }
+            if (candidate.equals(protectedFile)) {
+                continue;
+            }
+            if (candidate.delete()) {
+                toDelete--;
+            }
+        }
     }
 
     synchronized void delete(String feedId, String episodeId) throws IOException {
@@ -152,14 +200,23 @@ final class SkipAnalysisCache {
         final String sourceIdentity;
         final long rulesRevision;
         final long durationMs;
+        final long requestedDurationMs;
+        final boolean reachedEof;
         final List<SkipCoverage> coverage;
         final List<SkipMarkerHit> hits;
 
         Entry(String sourceIdentity, long rulesRevision, long durationMs,
-              List<SkipCoverage> coverage, List<SkipMarkerHit> hits) {
+                List<SkipCoverage> coverage, List<SkipMarkerHit> hits) {
+            this(sourceIdentity, rulesRevision, durationMs, durationMs, false, coverage, hits);
+        }
+
+        Entry(String sourceIdentity, long rulesRevision, long durationMs, long requestedDurationMs,
+                boolean reachedEof, List<SkipCoverage> coverage, List<SkipMarkerHit> hits) {
             this.sourceIdentity = sourceIdentity;
             this.rulesRevision = rulesRevision;
             this.durationMs = durationMs;
+            this.requestedDurationMs = requestedDurationMs > 0 ? requestedDurationMs : durationMs;
+            this.reachedEof = reachedEof;
             this.coverage = Collections.unmodifiableList(new ArrayList<>(coverage));
             this.hits = Collections.unmodifiableList(new ArrayList<>(hits));
         }

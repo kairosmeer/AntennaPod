@@ -9,6 +9,7 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -20,6 +21,7 @@ import androidx.appcompat.app.AppCompatDialogFragment;
 import androidx.media3.common.DeviceInfo;
 import androidx.media3.common.MediaItem;
 import androidx.media3.session.MediaController;
+import androidx.recyclerview.widget.ConcatAdapter;
 import androidx.recyclerview.widget.DividerItemDecoration;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -30,6 +32,7 @@ import de.danoeh.antennapod.event.PlayerStatusEvent;
 import de.danoeh.antennapod.event.playback.PlaybackPositionEvent;
 import de.danoeh.antennapod.model.feed.Chapter;
 import de.danoeh.antennapod.model.feed.FeedMedia;
+import de.danoeh.antennapod.playback.base.MediaItemAdapter;
 import de.danoeh.antennapod.playback.cast.CastStateListener;
 import de.danoeh.antennapod.playback.service.PlaybackController;
 import de.danoeh.antennapod.playback.service.PlaybackServiceStarter;
@@ -62,19 +65,19 @@ import java.util.List;
 public class ChaptersFragment extends AppCompatDialogFragment {
     public static final String TAG = "ChaptersFragment";
     private ChaptersListAdapter adapter;
+    private SkipAnalysisHeaderAdapter skipHeaderAdapter;
     private Disposable disposable;
     private int focusedChapter = -1;
     private FeedMedia media;
     private LinearLayoutManager layoutManager;
     private ProgressBar progressBar;
+    private TextView emptyView;
     private SwipeRefreshLayout swipeRefreshLayout;
-    private LinearLayout skipAnalysisRows;
-    private TextView skipAnalysisStatus;
-    private Button skipAnalysisRetry;
     private SkipSubscription skipSubscription;
     private Uri skipSourceUri;
     private String skipFeedId;
     private String skipEpisodeId;
+    private long skipAnalysisDuration;
     private int skipSourceGeneration;
     private CastStateListener castStateListener;
 
@@ -99,23 +102,22 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         swipeRefreshLayout = root.findViewById(R.id.swipeRefresh);
         swipeRefreshLayout.setEnabled(false);
         swipeRefreshLayout.setOnRefreshListener(() -> loadMediaInfo(true));
-        RecyclerView recyclerView = root.findViewById(R.id.recyclerView);
         progressBar = root.findViewById(R.id.progLoading);
-        skipAnalysisRows = root.findViewById(R.id.skipAnalysisRows);
-        skipAnalysisStatus = root.findViewById(R.id.skipAnalysisStatus);
-        skipAnalysisRetry = root.findViewById(R.id.skipAnalysisRetry);
-        skipAnalysisRetry.setOnClickListener(v -> retrySkipAnalysis());
+        emptyView = root.findViewById(R.id.emptyView);
+        RecyclerView recyclerView = root.findViewById(R.id.recyclerView);
+        recyclerView.setHasFixedSize(false);
         layoutManager = new LinearLayoutManager(getActivity());
         recyclerView.setLayoutManager(layoutManager);
         recyclerView.addItemDecoration(new DividerItemDecoration(recyclerView.getContext(),
                 layoutManager.getOrientation()));
 
+        skipHeaderAdapter = new SkipAnalysisHeaderAdapter();
         adapter = new ChaptersListAdapter(getActivity(), pos -> {
             Chapter chapter = adapter.getItem(pos);
             new PlaybackServiceStarter(getActivity(), media).withStartPosition(chapter.getStart()).start();
             updateChapterSelection(pos, true);
         });
-        recyclerView.setAdapter(adapter);
+        recyclerView.setAdapter(new ConcatAdapter(skipHeaderAdapter, adapter));
 
         progressBar.setVisibility(View.VISIBLE);
         observeSkipAnalysis();
@@ -130,37 +132,73 @@ public class ChaptersFragment extends AppCompatDialogFragment {
             skipSubscription = null;
         }
         skipSourceUri = null;
-        skipAnalysisRetry.setVisibility(View.GONE);
-        displaySkipAnalysis(SkipAnalysisSnapshot.notAnalyzed("", ""));
+        skipAnalysisDuration = 0;
+        if (skipHeaderAdapter == null) {
+            return;
+        }
+        skipHeaderAdapter.clear();
+        updateEmptyState();
         if (media == null || media.getItem() == null || media.getItem().getFeed() == null) {
-            displaySkipAnalysis(SkipAnalysisSnapshot.notAnalyzed("", ""));
             return;
         }
         skipFeedId = String.valueOf(media.getItem().getFeed().getId());
         skipEpisodeId = String.valueOf(media.getItem().getId());
         if (skipFeedId == null || skipFeedId.isEmpty() || skipEpisodeId == null || skipEpisodeId.isEmpty()) {
-            displaySkipAnalysis(SkipAnalysisSnapshot.notAnalyzed("", ""));
             return;
         }
         final FeedMedia observedMedia = media;
         PlaybackController.bindToMedia3Service(getActivity(), controller -> {
             Uri sourceUri = getCurrentSkipSource(controller, observedMedia);
+            long duration = resolveSkipDuration(controller, observedMedia);
             if (getActivity() != null) {
                 getActivity().runOnUiThread(() -> {
-                    if (!isAdded() || skipAnalysisRows == null || generation != skipSourceGeneration
+                    if (!isAdded() || skipHeaderAdapter == null || generation != skipSourceGeneration
                             || this.media != observedMedia) {
                         return;
                     }
                     if (sourceUri == null) {
-                        skipAnalysisRows.removeAllViews();
-                        skipAnalysisStatus.setText(R.string.audio_skip_playback_no_audio);
-                        skipAnalysisRetry.setVisibility(View.GONE);
+                        List<SkipRule> rules = SkipManager.getInstance(requireContext()).getRules(skipFeedId);
+                        skipHeaderAdapter.showNoAudio(!rules.isEmpty(), rules);
+                        updateEmptyState();
                         return;
                     }
-                    observeSkipSnapshot(generation, observedMedia, sourceUri);
+                    observeSkipSnapshot(generation, observedMedia, sourceUri, duration);
                 });
             }
         });
+    }
+
+    static long resolveSkipDuration(@Nullable MediaController controller, @Nullable FeedMedia media) {
+        long mediaDuration = media != null ? media.getDuration() : 0;
+        if (controller == null || media == null) {
+            return Math.max(0, mediaDuration);
+        }
+        MediaItem item = controller.getCurrentMediaItem();
+        long controllerDuration = item != null && String.valueOf(media.getId()).equals(item.mediaId)
+                ? controller.getDuration() : 0;
+        return Math.max(0, Math.max(controllerDuration, mediaDuration));
+    }
+
+    static boolean hasSkipContent(@Nullable SkipAnalysisSnapshot snapshot, List<SkipRule> rules) {
+        if (rules != null && !rules.isEmpty()) {
+            return true;
+        }
+        if (snapshot == null || snapshot.status == SkipAnalysisStatus.NOT_ANALYZED) {
+            return false;
+        }
+        if (!snapshot.occurrences.isEmpty() || !snapshot.detections.isEmpty()) {
+            return true;
+        }
+        return snapshot.status != SkipAnalysisStatus.NO_MATCHES;
+    }
+
+    private void updateEmptyState() {
+        if (emptyView == null || adapter == null || skipHeaderAdapter == null) {
+            return;
+        }
+        boolean showEmpty = media != null && adapter.getItemCount() == 0
+                && skipHeaderAdapter.getItemCount() == 0;
+        emptyView.setVisibility(showEmpty ? View.VISIBLE : View.GONE);
     }
 
     private boolean isCurrentLocalPlayback(MediaController controller, FeedMedia media) {
@@ -197,10 +235,13 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         return source != null && SkipStreamingSource.isAvailable(source) ? source : null;
     }
 
-    private void observeSkipSnapshot(int generation, FeedMedia media, Uri sourceUri) {
+    private void observeSkipSnapshot(int generation, FeedMedia media, Uri sourceUri, long durationMs) {
         skipSourceUri = sourceUri;
+        skipAnalysisDuration = Math.max(durationMs, 0);
         SkipManager manager = SkipManager.getInstance(requireContext());
-        manager.restoreAnalysis(skipFeedId, skipEpisodeId, sourceUri, media.getDuration());
+        if (skipAnalysisDuration > 0 && !SkipStreamingSource.isStreaming(sourceUri)) {
+            manager.restoreAnalysis(skipFeedId, skipEpisodeId, sourceUri, skipAnalysisDuration);
+        }
         SkipAnalysisSnapshot initialSnapshot = manager.getSnapshot(skipFeedId, skipEpisodeId);
         if (matchesSource(initialSnapshot, sourceUri)) {
             displaySkipAnalysis(initialSnapshot);
@@ -210,7 +251,7 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         skipSubscription = manager.observe(skipFeedId, skipEpisodeId, snapshot -> {
             if (getActivity() != null) {
                 getActivity().runOnUiThread(() -> {
-                    if (isAdded() && skipAnalysisRows != null && generation == skipSourceGeneration
+                    if (isAdded() && skipHeaderAdapter != null && generation == skipSourceGeneration
                             && this.media == media && observedFeedId.equals(snapshot.feedId)
                             && observedEpisodeId.equals(snapshot.episodeId) && matchesSource(snapshot, sourceUri)) {
                         displaySkipAnalysis(snapshot);
@@ -227,12 +268,24 @@ public class ChaptersFragment extends AppCompatDialogFragment {
     }
 
     private void displaySkipAnalysis(SkipAnalysisSnapshot snapshot) {
-        if (skipAnalysisRows == null || skipAnalysisStatus == null || skipAnalysisRetry == null) {
+        if (skipHeaderAdapter == null || getContext() == null) {
             return;
         }
-        skipAnalysisRows.removeAllViews();
-        skipAnalysisRetry.setVisibility(snapshot.status == SkipAnalysisStatus.ERROR ? View.VISIBLE : View.GONE);
-        skipAnalysisRetry.setEnabled(snapshot.status == SkipAnalysisStatus.ERROR);
+        if (snapshot.durationMs > skipAnalysisDuration) {
+            skipAnalysisDuration = snapshot.durationMs;
+        }
+        List<SkipRule> rules = skipFeedId == null ? Collections.emptyList()
+                : SkipManager.getInstance(requireContext()).getRules(skipFeedId);
+        skipHeaderAdapter.showSnapshot(hasSkipContent(snapshot, rules), snapshot, rules);
+        updateEmptyState();
+    }
+
+    private void bindSkipAnalysis(HeaderHolder holder, SkipAnalysisSnapshot snapshot,
+                                  List<SkipRule> rules, boolean retryDisabled) {
+        holder.rows.removeAllViews();
+        boolean isError = snapshot.status == SkipAnalysisStatus.ERROR;
+        holder.retry.setVisibility(isError ? View.VISIBLE : View.GONE);
+        holder.retry.setEnabled(isError && !retryDisabled);
         String status;
         if (snapshot.status == SkipAnalysisStatus.ANALYZING) {
             status = snapshot.occurrences.isEmpty()
@@ -270,41 +323,32 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         } else {
             status = getString(R.string.audio_skip_playback_not_analyzed);
         }
-        skipAnalysisStatus.setText(status);
-        List<SkipRule> rules = skipFeedId == null ? Collections.emptyList()
-                : SkipManager.getInstance(requireContext()).getRules(skipFeedId);
+        holder.status.setText(status);
+        LayoutInflater inflater = LayoutInflater.from(holder.itemView.getContext());
         for (SkipOccurrence occurrence : snapshot.occurrences) {
-            View row = getLayoutInflater().inflate(R.layout.skip_analysis_row, skipAnalysisRows, false);
-            TextView rule = row.findViewById(R.id.skipAnalysisRule);
-            TextView range = row.findViewById(R.id.skipAnalysisRange);
-            TextView quality = row.findViewById(R.id.skipAnalysisMatchQuality);
-            Button listen = row.findViewById(R.id.skipAnalysisListen);
-            Button jump = row.findViewById(R.id.skipAnalysisJump);
-            String ruleName = occurrence.ruleId;
-            for (SkipRule candidate : rules) {
-                if (candidate.id.equals(occurrence.ruleId)) {
-                    ruleName = candidate.name;
-                    break;
-                }
-            }
+            View row = inflater.inflate(R.layout.skip_analysis_row, holder.rows, false);
+            SkipRule matched = findRuleById(rules, occurrence.ruleId);
+            String ruleName = matched != null ? matched.name : occurrence.ruleId;
             String start = formatTime(occurrence.startMs);
             String end = formatTime(occurrence.endMs);
+            TextView rule = row.findViewById(R.id.skipAnalysisRule);
             rule.setText(getString(R.string.audio_skip_playback_rule, ruleName));
+            TextView range = row.findViewById(R.id.skipAnalysisRange);
             range.setText(getString(R.string.audio_skip_playback_range, start, end));
+            TextView quality = row.findViewById(R.id.skipAnalysisMatchQuality);
             quality.setText(getString(R.string.audio_skip_playback_match_quality,
                     Math.round(occurrence.score * 100)));
             row.setContentDescription(getString(
                     R.string.audio_skip_playback_detected_with_quality_accessibility,
                     start, end, Math.round(occurrence.score * 100)));
+            Button listen = row.findViewById(R.id.skipAnalysisListen);
             listen.setOnClickListener(v -> seekTo(occurrence.startMs, true));
+            Button jump = row.findViewById(R.id.skipAnalysisJump);
             jump.setOnClickListener(v -> seekTo(occurrence.endMs, false));
-            skipAnalysisRows.addView(row);
+            holder.rows.addView(row);
         }
         for (SkipDetection detection : snapshot.detections) {
-            View row = getLayoutInflater().inflate(R.layout.skip_analysis_diagnostic_row,
-                    skipAnalysisRows, false);
-            TextView rule = row.findViewById(R.id.skipAnalysisDiagnosticRule);
-            TextView details = row.findViewById(R.id.skipAnalysisDiagnosticDetails);
+            View row = inflater.inflate(R.layout.skip_analysis_diagnostic_row, holder.rows, false);
             final SkipRule matchedRule = findRuleById(rules, detection.ruleId);
             String ruleName = matchedRule != null ? matchedRule.name : detection.ruleId;
             String time = formatTime(detection.timeMs);
@@ -312,7 +356,9 @@ public class ChaptersFragment extends AppCompatDialogFragment {
                     ? getString(R.string.audio_skip_playback_start_marker)
                     : getString(R.string.audio_skip_playback_end_marker);
             String reason = getString(diagnosticReason(detection.reason));
+            TextView rule = row.findViewById(R.id.skipAnalysisDiagnosticRule);
             rule.setText(getString(R.string.audio_skip_playback_rule, ruleName));
+            TextView details = row.findViewById(R.id.skipAnalysisDiagnosticDetails);
             details.setText(detection.reason == SkipDetection.Reason.FALLBACK
                     ? getString(R.string.audio_skip_playback_diagnostic_fallback, time,
                     formatTime(detection.endMs), role, reason)
@@ -328,7 +374,7 @@ public class ChaptersFragment extends AppCompatDialogFragment {
                 action.setVisibility(View.VISIBLE);
                 action.setOnClickListener(v -> openMissingMarkerEditor(matchedRule, detection, targetMarker));
             }
-            skipAnalysisRows.addView(row);
+            holder.rows.addView(row);
         }
     }
 
@@ -389,21 +435,25 @@ public class ChaptersFragment extends AppCompatDialogFragment {
     }
 
     private void retrySkipAnalysis() {
+        long duration = media == null ? 0 : Math.max(skipAnalysisDuration, media.getDuration());
         if (media == null || skipSourceUri == null || skipFeedId == null
-                || skipEpisodeId == null || media.getDuration() <= 0) {
+                || skipEpisodeId == null || duration <= 0) {
             return;
         }
-        skipAnalysisRetry.setEnabled(false);
+        if (skipHeaderAdapter != null) {
+            skipHeaderAdapter.disableRetry();
+        }
         FeedMedia capturedMedia = media;
         if (!SkipStreamingSource.isStreaming(skipSourceUri)) {
             SkipManager.getInstance(requireContext()).retryAnalysis(skipFeedId, skipEpisodeId, skipSourceUri,
-                    capturedMedia.getDuration(), 0, SkipPriority.HIGH);
+                    duration, 0, SkipPriority.HIGH);
             return;
         }
         PlaybackController.bindToMedia3Service(getActivity(), controller -> {
-            if (getActivity() != null && this.media == capturedMedia) {
+            long effectiveDuration = Math.max(duration, resolveSkipDuration(controller, capturedMedia));
+            if (getActivity() != null && this.media == capturedMedia && effectiveDuration > 0) {
                 SkipManager.getInstance(requireContext()).retryAnalysis(skipFeedId, skipEpisodeId, skipSourceUri,
-                        capturedMedia.getDuration(), Math.max(0, controller.getCurrentPosition()),
+                        effectiveDuration, Math.max(0, controller.getCurrentPosition()),
                         SkipPriority.HIGH);
             }
         });
@@ -434,10 +484,28 @@ public class ChaptersFragment extends AppCompatDialogFragment {
     }
 
     private void seekTo(long positionMs, boolean play) {
-        PlaybackController.bindToMedia3Service(getActivity(), controller -> {
-            controller.seekTo(positionMs);
-            if (play && !controller.isPlaying()) {
-                controller.play();
+        final Activity activity = getActivity();
+        final FeedMedia targetMedia = media;
+        if (activity == null) {
+            return;
+        }
+        PlaybackController.bindToMedia3Service(activity, controller -> {
+            if (controller.getCurrentMediaItem() != null
+                    && (targetMedia == null
+                    || String.valueOf(targetMedia.getId()).equals(controller.getCurrentMediaItem().mediaId))) {
+                controller.seekTo(positionMs);
+                if (play && !controller.isPlaying()) {
+                    controller.play();
+                }
+            } else if (targetMedia != null) {
+                if (play) {
+                    new PlaybackServiceStarter(activity, targetMedia)
+                            .withStartPosition(positionMs)
+                            .start();
+                } else {
+                    controller.setMediaItem(MediaItemAdapter.fromMediaIdStub(targetMedia.getId()), positionMs);
+                    controller.prepare();
+                }
             }
         });
     }
@@ -487,8 +555,8 @@ public class ChaptersFragment extends AppCompatDialogFragment {
             skipSubscription.close();
             skipSubscription = null;
         }
-        skipAnalysisRows = null;
-        skipAnalysisStatus = null;
+        skipHeaderAdapter = null;
+        emptyView = null;
         super.onDestroyView();
     }
 
@@ -545,8 +613,9 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         swipeRefreshLayout.setEnabled(media.getItem() != null
                 && !TextUtils.isEmpty(media.getItem().getPodcastIndexChapterUrl()));
         int positionOfCurrentChapter = getCurrentChapter(media, media.getPosition());
-        updateChapterSelection(positionOfCurrentChapter, true);
         observeSkipAnalysis();
+        updateChapterSelection(positionOfCurrentChapter, true);
+        updateEmptyState();
     }
 
     private void updateChapterSelection(int position, boolean scrollTo) {
@@ -557,10 +626,101 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         if (position != -1 && focusedChapter != position) {
             focusedChapter = position;
             adapter.notifyChapterChanged(focusedChapter);
-            if (scrollTo && (layoutManager.findFirstCompletelyVisibleItemPosition() >= position
-                    || layoutManager.findLastCompletelyVisibleItemPosition() <= position)) {
-                layoutManager.scrollToPositionWithOffset(position, 100);
+            int headerCount = skipHeaderAdapter == null ? 0 : skipHeaderAdapter.getItemCount();
+            int adapterPosition = position + headerCount;
+            if (scrollTo && (layoutManager.findFirstCompletelyVisibleItemPosition() >= adapterPosition
+                    || layoutManager.findLastCompletelyVisibleItemPosition() <= adapterPosition)) {
+                layoutManager.scrollToPositionWithOffset(adapterPosition, 100);
             }
+        }
+    }
+
+    private static final class HeaderHolder extends RecyclerView.ViewHolder {
+        final LinearLayout rows;
+        final TextView status;
+        final Button retry;
+
+        HeaderHolder(@NonNull View itemView) {
+            super(itemView);
+            rows = itemView.findViewById(R.id.skipAnalysisRows);
+            status = itemView.findViewById(R.id.skipAnalysisStatus);
+            retry = itemView.findViewById(R.id.skipAnalysisRetry);
+        }
+    }
+
+    private final class SkipAnalysisHeaderAdapter extends RecyclerView.Adapter<HeaderHolder> {
+        private boolean visible;
+        private SkipAnalysisSnapshot snapshot = SkipAnalysisSnapshot.notAnalyzed("", "");
+        private List<SkipRule> rules = Collections.emptyList();
+        private boolean noAudio;
+        private boolean retryDisabled;
+
+        void clear() {
+            noAudio = false;
+            retryDisabled = false;
+            snapshot = SkipAnalysisSnapshot.notAnalyzed("", "");
+            rules = Collections.emptyList();
+            updateVisibility(false);
+        }
+
+        void showNoAudio(boolean show, List<SkipRule> currentRules) {
+            noAudio = true;
+            retryDisabled = false;
+            snapshot = SkipAnalysisSnapshot.notAnalyzed("", "");
+            rules = currentRules;
+            updateVisibility(show);
+        }
+
+        void showSnapshot(boolean show, SkipAnalysisSnapshot currentSnapshot, List<SkipRule> currentRules) {
+            noAudio = false;
+            retryDisabled = false;
+            snapshot = currentSnapshot;
+            rules = currentRules;
+            updateVisibility(show);
+        }
+
+        void disableRetry() {
+            retryDisabled = true;
+            if (visible) {
+                notifyItemChanged(0);
+            }
+        }
+
+        private void updateVisibility(boolean show) {
+            if (visible && !show) {
+                visible = false;
+                notifyItemRemoved(0);
+            } else if (!visible && show) {
+                visible = true;
+                notifyItemInserted(0);
+            } else if (visible) {
+                notifyItemChanged(0);
+            }
+        }
+
+        @NonNull
+        @Override
+        public HeaderHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            View view = LayoutInflater.from(parent.getContext())
+                    .inflate(R.layout.skip_analysis_section, parent, false);
+            return new HeaderHolder(view);
+        }
+
+        @Override
+        public void onBindViewHolder(@NonNull HeaderHolder holder, int position) {
+            holder.retry.setOnClickListener(v -> retrySkipAnalysis());
+            if (noAudio) {
+                holder.rows.removeAllViews();
+                holder.status.setText(R.string.audio_skip_playback_no_audio);
+                holder.retry.setVisibility(View.GONE);
+                return;
+            }
+            bindSkipAnalysis(holder, snapshot, rules, retryDisabled);
+        }
+
+        @Override
+        public int getItemCount() {
+            return visible ? 1 : 0;
         }
     }
 }

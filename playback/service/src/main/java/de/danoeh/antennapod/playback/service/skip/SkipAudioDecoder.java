@@ -25,6 +25,9 @@ import java.util.Collections;
 @OptIn(markerClass = UnstableApi.class)
 final class SkipAudioDecoder {
     private static final String TAG = "SkipAudioDecoder";
+    private static final String KEY_ENCODER_DELAY = "encoder-delay";
+    private static final String KEY_ENCODER_PADDING = "encoder-padding";
+    private static final String KEY_PCM_ENCODING = "pcm-encoding";
     private static final int DIAGNOSTIC_BUFFER_COUNT = 6;
     private static final int MAX_ENCODER_PADDING_SECONDS = 10;
     private static final int MAX_ENCODER_PADDING_VALUES = 1_000_000;
@@ -58,19 +61,6 @@ final class SkipAudioDecoder {
     static DecodedAudio decodeForAnalysis(Context context, Uri uri, long startMs, long endMs)
             throws IOException, InterruptedException {
         try (Session session = openSession(context, uri, true, true)) {
-            return session.decode(startMs, endMs);
-        }
-    }
-
-    static DecodedAudio decodePreview(Context context, Uri uri, long startMs, long endMs,
-                                      boolean fetchMissing) throws IOException, InterruptedException {
-        if (context == null || uri == null) {
-            throw new IllegalArgumentException("Context and URI are required");
-        }
-        validateRange(startMs, endMs);
-        long historyMs = oneShotHistoryMs(startMs, endMs);
-        try (Session session = new Session(windowStartMs ->
-                new CodecDecoder(context, uri, fetchMissing, false, true, windowStartMs, historyMs))) {
             return session.decode(startMs, endMs);
         }
     }
@@ -271,16 +261,16 @@ final class SkipAudioDecoder {
                 sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                 channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                 validateFormat(sampleRate, channels);
-                encoderDelayFrames = inputFormat.containsKey(MediaFormat.KEY_ENCODER_DELAY)
-                        ? Math.max(0, inputFormat.getInteger(MediaFormat.KEY_ENCODER_DELAY)) : 0;
-                encoderPaddingFrames = Math.max(0, formatInteger(inputFormat, MediaFormat.KEY_ENCODER_PADDING));
+                encoderDelayFrames = inputFormat.containsKey(KEY_ENCODER_DELAY)
+                        ? Math.max(0, inputFormat.getInteger(KEY_ENCODER_DELAY)) : 0;
+                encoderPaddingFrames = Math.max(0, formatInteger(inputFormat, KEY_ENCODER_PADDING));
                 encoderDelayUs = encoderDelayFrames * 1_000_000.0 / sampleRate;
-                inputFormat.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0);
-                inputFormat.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0);
+                inputFormat.setInteger(KEY_ENCODER_DELAY, 0);
+                inputFormat.setInteger(KEY_ENCODER_PADDING, 0);
                 history = new PcmHistory(preserveSourceAudio ? sampleRate : SkipFingerprint.SAMPLE_RATE,
                         preserveSourceAudio ? channels : 1, historyMs);
                 codec = MediaCodec.createDecoderByType(mime);
-                String codecName = codec.getName();
+                final String codecName = codec.getName();
                 codec.configure(inputFormat, null, null, 0);
                 codec.start();
                 codecStarted = true;
@@ -291,9 +281,9 @@ final class SkipAudioDecoder {
                 debug("start codec=" + codecName + " requestMs=" + startMs + " seekMs=" + seekStartMs
                         + " firstInputPtsUs=" + extractor.getSampleTime() + " inputRate=" + sampleRate
                         + " inputChannels=" + channels + " inputDelay=" + encoderDelayFrames
-                        + " configuredDelay=" + formatInteger(inputFormat, MediaFormat.KEY_ENCODER_DELAY)
+                        + " configuredDelay=" + formatInteger(inputFormat, KEY_ENCODER_DELAY)
                         + " inputPadding=" + encoderPaddingFrames + " configuredPadding="
-                        + formatInteger(inputFormat, MediaFormat.KEY_ENCODER_PADDING));
+                        + formatInteger(inputFormat, KEY_ENCODER_PADDING));
                 remainingEncoderDelayFrames = encoderDelayFramesAtStart(
                         encoderDelayFrames, extractor.getSampleTime());
                 if (streamingSource != null) {
@@ -467,11 +457,11 @@ final class SkipAudioDecoder {
                 }
                 sampleRate = outputSampleRate;
                 channels = outputChannels;
-                encoding = format.containsKey(MediaFormat.KEY_PCM_ENCODING)
-                        ? format.getInteger(MediaFormat.KEY_PCM_ENCODING) : AudioFormat.ENCODING_PCM_16BIT;
+                encoding = format.containsKey(KEY_PCM_ENCODING)
+                        ? format.getInteger(KEY_PCM_ENCODING) : AudioFormat.ENCODING_PCM_16BIT;
                 debug("output format rate=" + sampleRate + " channels=" + channels + " encoding=" + encoding
-                        + " delay=" + formatInteger(format, MediaFormat.KEY_ENCODER_DELAY)
-                        + " padding=" + formatInteger(format, MediaFormat.KEY_ENCODER_PADDING));
+                        + " delay=" + formatInteger(format, KEY_ENCODER_DELAY)
+                        + " padding=" + formatInteger(format, KEY_ENCODER_PADDING));
                 return true;
             }
             if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
@@ -1118,10 +1108,6 @@ final class SkipAudioDecoder {
     }
 
     private static final class WaveformDecoder implements AutoCloseable {
-        private static final String KEY_ENCODER_DELAY = "encoder-delay";
-        private static final String KEY_ENCODER_PADDING = "encoder-padding";
-        private static final String KEY_PCM_ENCODING = "pcm-encoding";
-
         private final Uri uri;
         private final long startMs;
         private final long endMs;

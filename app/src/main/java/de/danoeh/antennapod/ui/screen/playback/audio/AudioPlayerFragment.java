@@ -324,7 +324,11 @@ public class AudioPlayerFragment extends Fragment implements
         .subscribeOn(Schedulers.computation())
         .observeOn(AndroidSchedulers.mainThread())
         .subscribe(media -> {
+            boolean mediaChanged = currentMedia == null || currentMedia.getId() != media.getId();
             currentMedia = media;
+            if (sbPosition != null && (mediaChanged || media.localFileAvailable())) {
+                sbPosition.setSecondaryProgress(0);
+            }
             updateUi();
             subscribeToSkipAnalysis();
             if (media.getChapters() == null) {
@@ -374,12 +378,13 @@ public class AudioPlayerFragment extends Fragment implements
         skipFeedId = String.valueOf(currentMedia.getItem().getFeed().getId());
         skipEpisodeId = String.valueOf(currentMedia.getItem().getId());
         if (skipFeedId == null || skipFeedId.isEmpty() || skipEpisodeId == null
-                || skipEpisodeId.isEmpty() || currentMedia.getDuration() <= 0) {
+                || skipEpisodeId.isEmpty()) {
             return;
         }
         final FeedMedia observedMedia = currentMedia;
         PlaybackController.bindToMedia3Service(getActivity(), controller -> {
             Uri sourceUri = getCurrentSkipSource(controller, observedMedia);
+            long duration = resolveSkipDuration(controller, observedMedia);
             if (getActivity() != null) {
                 getActivity().runOnUiThread(() -> {
                     if (!isAdded() || getView() == null || currentMedia == null
@@ -398,7 +403,7 @@ public class AudioPlayerFragment extends Fragment implements
                     addSkipRuleButton.setEnabled(true);
                     addSkipRuleButton.setText(R.string.audio_skip_add_rule_short);
                     addSkipRuleButton.setContentDescription(addSkipRuleButton.getText());
-                    observeSkipSnapshot(generation, observedMedia, sourceUri);
+                    observeSkipSnapshot(generation, observedMedia, sourceUri, duration);
                 });
             }
         });
@@ -412,6 +417,7 @@ public class AudioPlayerFragment extends Fragment implements
         final FeedMedia observedMedia = currentMedia;
         PlaybackController.bindToMedia3Service(getActivity(), controller -> {
             Uri sourceUri = getCurrentSkipSource(controller, observedMedia);
+            long duration = resolveSkipDuration(controller, observedMedia);
             if (sourceUri == null || getActivity() == null) {
                 return;
             }
@@ -421,14 +427,24 @@ public class AudioPlayerFragment extends Fragment implements
                         || sbPosition == null) {
                     return;
                 }
-                int generation = ++skipSourceGeneration;
                 addSkipRuleButton.setVisibility(View.VISIBLE);
                 addSkipRuleButton.setEnabled(true);
                 addSkipRuleButton.setText(R.string.audio_skip_add_rule_short);
                 addSkipRuleButton.setContentDescription(addSkipRuleButton.getText());
-                observeSkipSnapshot(generation, observedMedia, sourceUri);
+                observeSkipSnapshot(++skipSourceGeneration, observedMedia, sourceUri, duration);
             });
         });
+    }
+
+    static long resolveSkipDuration(@Nullable MediaController controller, @Nullable FeedMedia media) {
+        long mediaDuration = media != null ? media.getDuration() : 0;
+        if (controller == null || media == null) {
+            return Math.max(0, mediaDuration);
+        }
+        MediaItem item = controller.getCurrentMediaItem();
+        long controllerDuration = item != null && String.valueOf(media.getId()).equals(item.mediaId)
+                ? controller.getDuration() : 0;
+        return Math.max(0, Math.max(controllerDuration, mediaDuration));
     }
 
     private boolean isCurrentLocalPlayback(MediaController controller, FeedMedia media) {
@@ -465,13 +481,18 @@ public class AudioPlayerFragment extends Fragment implements
         return source != null && SkipStreamingSource.isAvailable(source) ? source : null;
     }
 
-    private void observeSkipSnapshot(int generation, FeedMedia media, Uri sourceUri) {
+    private void observeSkipSnapshot(int generation, FeedMedia media, Uri sourceUri, long durationMs) {
         skipAnalysisSource = sourceUri;
-        skipAnalysisDuration = Math.max(media.getDuration(), 0);
+        skipAnalysisDuration = Math.max(durationMs, 0);
         SkipManager manager = SkipManager.getInstance(requireContext());
-        manager.restoreAnalysis(skipFeedId, skipEpisodeId, sourceUri, skipAnalysisDuration);
+        if (skipAnalysisDuration > 0 && !SkipStreamingSource.isStreaming(sourceUri)) {
+            manager.restoreAnalysis(skipFeedId, skipEpisodeId, sourceUri, skipAnalysisDuration);
+        }
         SkipAnalysisSnapshot initialSnapshot = manager.getSnapshot(skipFeedId, skipEpisodeId);
         if (matchesSource(initialSnapshot, sourceUri)) {
+            if (initialSnapshot.durationMs > skipAnalysisDuration) {
+                skipAnalysisDuration = initialSnapshot.durationMs;
+            }
             sbPosition.setSkipAnalysis(initialSnapshot);
             updateSkipAnalysisButton(initialSnapshot);
         }
@@ -488,6 +509,9 @@ public class AudioPlayerFragment extends Fragment implements
                             || !matchesSource(snapshot, sourceUri)
                             || sbPosition == null) {
                         return;
+                    }
+                    if (snapshot.durationMs > skipAnalysisDuration) {
+                        skipAnalysisDuration = snapshot.durationMs;
                     }
                     sbPosition.setSkipAnalysis(snapshot);
                     updateSkipAnalysisButton(snapshot);
@@ -625,8 +649,9 @@ public class AudioPlayerFragment extends Fragment implements
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onPlayerStatusEvent(PlayerStatusEvent event) {
         updatePlaybackButton();
-        if (currentMedia == null || currentMedia.getId()
-                != PlaybackPreferences.getCurrentlyPlayingFeedMediaId()) {
+        if (currentMedia == null
+                || currentMedia.getId() != PlaybackPreferences.getCurrentlyPlayingFeedMediaId()
+                || currentMedia.getDuration() <= 0) {
             loadMediaInfo();
         } else {
             refreshSkipAnalysisSource();
@@ -711,8 +736,12 @@ public class AudioPlayerFragment extends Fragment implements
             progressIndicator.setVisibility(View.GONE);
             refreshSkipAnalysisSource();
         } else if (event.hasBufferedPosition()) {
-            sbPosition.setSecondaryProgress((int) (event.getBufferedPosition()
-                    * sbPosition.getMax() / (float) event.getDuration()));
+            if (currentMedia != null && currentMedia.localFileAvailable()) {
+                sbPosition.setSecondaryProgress(0);
+            } else if (event.getDuration() > 0) {
+                sbPosition.setSecondaryProgress((int) (event.getBufferedPosition()
+                        * sbPosition.getMax() / (float) event.getDuration()));
+            }
         }
     }
 

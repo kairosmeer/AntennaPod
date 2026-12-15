@@ -1,6 +1,7 @@
 package de.danoeh.antennapod.playback.service.skip;
 
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -55,7 +56,7 @@ public final class SkipPlaybackDecision {
         for (SkipOccurrence occurrence : occurrences) {
             String key = key(occurrence);
             current.add(key);
-            if (!state.knownOccurrences.contains(key) && contains(occurrence, positionMs)) {
+            if (!state.knownOccurrences.contains(key) && shouldSuppressOnDiscovery(occurrence, positionMs)) {
                 state.suppressedOccurrences.add(key);
             }
         }
@@ -87,16 +88,14 @@ public final class SkipPlaybackDecision {
         }
         removeExited(occurrences, positionMs, state.suppressedOccurrences);
         removeExited(occurrences, positionMs, state.consumedOccurrences);
-        if (isSuppressed(occurrences, positionMs, state)) {
-            return Decision.none();
-        }
         for (SkipOccurrence occurrence : occurrences) {
             String key = key(occurrence);
             boolean entered = contains(occurrence, positionMs)
                     || previousPositionMs >= 0 && previousPositionMs < occurrence.startMs
                     && positionMs >= occurrence.startMs;
             if (!entered || state.suppressedOccurrences.contains(key)
-                    || state.consumedOccurrences.contains(key)) {
+                    || state.consumedOccurrences.contains(key)
+                    || overlapsSuppressedBounded(occurrences, occurrence, positionMs, state)) {
                 continue;
             }
             if (occurrence.type == SkipRule.Type.FINISH) {
@@ -109,7 +108,8 @@ public final class SkipPlaybackDecision {
                 extended = false;
                 for (SkipOccurrence overlapping : occurrences) {
                     if (overlapping.startMs <= targetMs
-                            && !state.suppressedOccurrences.contains(key(overlapping))) {
+                            && !state.suppressedOccurrences.contains(key(overlapping))
+                            && !overlapsSuppressedBounded(occurrences, overlapping, positionMs, state)) {
                         if (overlapping.type == SkipRule.Type.FINISH
                                 && overlapping.startMs >= occurrence.startMs) {
                             state.consumedOccurrences.add(key);
@@ -135,15 +135,52 @@ public final class SkipPlaybackDecision {
             return false;
         }
         for (SkipOccurrence occurrence : occurrences) {
-            if (contains(occurrence, positionMs) && state.suppressedOccurrences.contains(key(occurrence))) {
+            if (occurrence.type != SkipRule.Type.FINISH && contains(occurrence, positionMs)
+                    && state.suppressedOccurrences.contains(key(occurrence))) {
                 return true;
             }
         }
         return false;
     }
 
+    private static boolean shouldSuppressOnDiscovery(SkipOccurrence occurrence, long positionMs) {
+        if (!contains(occurrence, positionMs)) {
+            return false;
+        }
+        return !(occurrence.startMs == 0 && positionMs == 0);
+    }
+
+    private static boolean overlapsSuppressedBounded(List<SkipOccurrence> occurrences, SkipOccurrence candidate,
+                                                     long positionMs, State state) {
+        for (SkipOccurrence other : occurrences) {
+            if (other.type == SkipRule.Type.FINISH || !contains(other, positionMs)
+                    || !state.suppressedOccurrences.contains(key(other))) {
+                continue;
+            }
+            if (rangesOverlap(candidate, other)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean rangesOverlap(SkipOccurrence first, SkipOccurrence second) {
+        if (first.type == SkipRule.Type.FINISH) {
+            return first.startMs < second.endMs;
+        }
+        if (second.type == SkipRule.Type.FINISH) {
+            return second.startMs < first.endMs;
+        }
+        return first.startMs < second.endMs && second.startMs < first.endMs;
+    }
+
     private static void removeExited(List<SkipOccurrence> occurrences, long positionMs, Set<String> keys) {
-        keys.removeIf(key -> !containsKey(occurrences, key, positionMs));
+        Iterator<String> iterator = keys.iterator();
+        while (iterator.hasNext()) {
+            if (!containsKey(occurrences, iterator.next(), positionMs)) {
+                iterator.remove();
+            }
+        }
     }
 
     private static boolean containsKey(List<SkipOccurrence> occurrences, String key, long positionMs) {

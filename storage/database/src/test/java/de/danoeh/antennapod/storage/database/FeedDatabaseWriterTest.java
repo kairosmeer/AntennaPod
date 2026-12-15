@@ -8,6 +8,8 @@ import de.danoeh.antennapod.model.feed.FeedItem;
 import de.danoeh.antennapod.model.feed.FeedItemFilter;
 import de.danoeh.antennapod.model.feed.FeedMedia;
 import de.danoeh.antennapod.model.feed.SortOrder;
+import de.danoeh.antennapod.net.download.serviceinterface.DownloadServiceInterface;
+import de.danoeh.antennapod.net.download.serviceinterface.DownloadServiceInterfaceStub;
 import de.danoeh.antennapod.net.sync.serviceinterface.SynchronizationQueue;
 import de.danoeh.antennapod.net.sync.serviceinterface.SynchronizationQueueStub;
 import de.danoeh.antennapod.playback.base.SkipAnalysisScheduler;
@@ -97,6 +99,42 @@ public class FeedDatabaseWriterTest {
 
         assertEquals(String.valueOf(feed.getId()), feedId.get());
         assertEquals(String.valueOf(item.getId()), episodeId.get());
+    }
+
+    @Test
+    public void deletingFeedRemovesSkipRules() throws Exception {
+        Feed feed = createFeed();
+        FeedItem item = createItem("item", "Item", feed);
+        feed.getItems().add(item);
+        PodDBAdapter adapter = PodDBAdapter.getInstance();
+        adapter.open();
+        adapter.setCompleteFeed(feed);
+        adapter.close();
+
+        AtomicReference<String> removedFeedId = new AtomicReference<>();
+        DownloadServiceInterface.setImpl(new DownloadServiceInterfaceStub());
+        SkipAnalysisScheduler.setImpl(new SkipAnalysisScheduler() {
+            @Override
+            public void enqueue(Context context, long mediaId) {
+            }
+
+            @Override
+            public void remove(Context context, long mediaId, String feedId, String episodeId) {
+            }
+
+            @Override
+            public void removeFeed(Context context, String feedId) {
+                removedFeedId.set(feedId);
+            }
+        });
+        try {
+            DBWriter.deleteFeed(context, feed.getId()).get();
+        } finally {
+            SkipAnalysisScheduler.setImpl(null);
+            DownloadServiceInterface.setImpl(null);
+        }
+
+        assertEquals(String.valueOf(feed.getId()), removedFeedId.get());
     }
 
     @Test

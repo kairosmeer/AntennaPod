@@ -159,4 +159,18 @@ public class AudioSkipRulesUiTest {
         assertEquals(2, replaced.samples.size());
         assertEquals("end-2", replaced.samples.get(1).id);
     }
+
+    @Test
+    public void betweenRuleAllowsUnboundedMaxZeroAndPreservesItInSavedState() {
+        assertTrue(AudioSkipRulesActivity.isValidBetweenRange(10_000, 0));
+        assertTrue(AudioSkipRulesActivity.isValidBetweenRange(0, 0));
+        assertTrue(AudioSkipRulesActivity.isValidBetweenRange(10_000, 30_000));
+        assertFalse(AudioSkipRulesActivity.isValidBetweenRange(30_000, 10_000));
+        assertFalse(AudioSkipRulesActivity.isValidBetweenRange(-1, 0));
+        assertFalse(AudioSkipRulesActivity.isValidBetweenRange(10_000, -1));
+
+        assertEquals(0, AudioSkipRulesActivity.normalizeBetweenMaxForState(10_000, 0));
+        assertEquals(30_000, AudioSkipRulesActivity.normalizeBetweenMaxForState(10_000, 30_000));
+        assertEquals(30_000, AudioSkipRulesActivity.normalizeBetweenMaxForState(30_000, 10_000));
+    }
 }

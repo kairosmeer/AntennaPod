@@ -39,6 +39,12 @@ public class SkipAnalysisWorker extends Worker {
         if (media == null) {
             return Result.success();
         }
+        SkipManager manager = SkipManager.getInstance(getApplicationContext());
+        if (media.getItem() != null && media.getItem().getFeed() != null
+                && !manager.hasEnabledRules(String.valueOf(media.getItem().getFeed().getId()))) {
+            clearRetryCounts(getApplicationContext(), mediaId);
+            return Result.success();
+        }
         if (!media.localFileAvailable() || media.getItem() == null || media.getItem().getFeed() == null
                 || media.getDuration() <= 0) {
             return retryWithCount(INPUT_RETRY_PREFIX, mediaId) ? Result.retry() : Result.failure();
@@ -46,7 +52,6 @@ public class SkipAnalysisWorker extends Worker {
 
         String feedId = String.valueOf(media.getItem().getFeed().getId());
         String episodeId = String.valueOf(media.getItem().getId());
-        SkipManager manager = SkipManager.getInstance(getApplicationContext());
 
         task = manager.analyze(feedId, episodeId, Uri.parse(media.getLocalFileUrl()), media.getDuration(), 0,
                 SkipPriority.BACKGROUND);

@@ -193,9 +193,12 @@ public class EpisodeDownloadWorker extends Worker {
             handler.run();
             DBWriter.addDownloadStatus(handler.getUpdatedStatus());
             SkipAnalysisScheduler scheduler = SkipAnalysisScheduler.get();
-            if (scheduler != null) {
+            if (scheduler != null && media.getItem() != null && media.getItem().getFeed() != null) {
                 try {
-                    scheduler.enqueue(getApplicationContext(), media.getId());
+                    if (scheduler.hasEnabledRules(getApplicationContext(),
+                            String.valueOf(media.getItem().getFeed().getId()))) {
+                        scheduler.enqueue(getApplicationContext(), media.getId());
+                    }
                 } catch (RuntimeException error) {
                     Log.w(TAG, "Unable to enqueue audio skip analysis", error);
                 }

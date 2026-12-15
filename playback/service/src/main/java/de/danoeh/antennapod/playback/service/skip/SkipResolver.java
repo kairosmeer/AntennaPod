@@ -2,7 +2,6 @@ package de.danoeh.antennapod.playback.service.skip;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -135,8 +134,10 @@ public final class SkipResolver {
             addMissingEnd(occurrences, detections, rule, openStart, episodeDurationMs, coverage);
         }
         occurrences = deduplicateOccurrences(occurrences);
-        detections.sort(Comparator.comparingLong((SkipDetection item) -> item.timeMs)
-                .thenComparing(item -> item.marker));
+        Collections.sort(detections, (first, second) -> {
+            int compare = Long.compare(first.timeMs, second.timeMs);
+            return compare != 0 ? compare : first.marker.compareTo(second.marker);
+        });
         return new Resolution(occurrences, detections);
     }
 
@@ -167,7 +168,7 @@ public final class SkipResolver {
                 matching.add(hit);
             }
         }
-        matching.sort(Comparator.comparingLong(hit -> hit.timeMs));
+        Collections.sort(matching, (first, second) -> Long.compare(first.timeMs, second.timeMs));
         List<HitOccurrence> result = new ArrayList<>();
         long clusterStartMs = -1;
         for (SkipMarkerHit hit : matching) {
@@ -320,7 +321,7 @@ public final class SkipResolver {
             return true;
         }
         List<SkipCoverage> sorted = new ArrayList<>(coverage);
-        sorted.sort(Comparator.comparingLong(item -> item.startMs));
+        Collections.sort(sorted, (first, second) -> Long.compare(first.startMs, second.startMs));
         long coveredUntil = startMs;
         for (SkipCoverage item : sorted) {
             if (item.endMs <= coveredUntil) {
@@ -346,7 +347,7 @@ public final class SkipResolver {
                 matching.add(hit);
             }
         }
-        matching.sort(Comparator.comparingLong(hit -> hit.timeMs));
+        Collections.sort(matching, (first, second) -> Long.compare(first.timeMs, second.timeMs));
         List<SkipMarkerHit> distinct = new ArrayList<>();
         long clusterStartMs = -1;
         for (SkipMarkerHit hit : matching) {
@@ -411,7 +412,7 @@ public final class SkipResolver {
             }
         }
         List<SkipOccurrence> result = new ArrayList<>(byRange.values());
-        result.sort(Comparator.comparingLong(occurrence -> occurrence.startMs));
+        Collections.sort(result, (first, second) -> Long.compare(first.startMs, second.startMs));
         return result;
     }
 

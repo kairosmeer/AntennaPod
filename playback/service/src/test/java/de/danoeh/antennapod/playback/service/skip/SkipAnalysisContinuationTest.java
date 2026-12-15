@@ -11,6 +11,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -25,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
@@ -55,6 +57,8 @@ public class SkipAnalysisContinuationTest {
         AudioDecoderShadow.incompleteAllDecodes = false;
         AudioDecoderShadow.incompleteLaterWindow = false;
         AudioDecoderShadow.incompleteLaterWindowRemaining = 0;
+        AudioDecoderShadow.lateStartOnSecondDecode = false;
+        AudioDecoderShadow.eofDurationMs = -1;
         AudioDecoderShadow.blockSecondDecode = false;
         AudioDecoderShadow.secondDecodeEntered = null;
         AudioDecoderShadow.secondDecodeRelease = null;
@@ -276,6 +280,104 @@ public class SkipAnalysisContinuationTest {
     }
 
     @Test
+    public void eofCompletedCheckpointIsReusedAcrossRestartAndRequestedDurationMismatch() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipManager firstManager = SkipManager.createForTest(context);
+        String feedId = UUID.randomUUID().toString();
+        String episodeId = "eof-checkpoint";
+        firstManager.saveRule(feedId, rule);
+        File audioFile = new File(context.getCacheDir(), "eof-" + UUID.randomUUID() + ".mp3");
+        assertTrue(audioFile.createNewFile());
+        Uri fileUri = Uri.fromFile(audioFile);
+        AudioDecoderShadow.eofDurationMs = 59_500;
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicReference<SkipAnalysisSnapshot> firstResult = new AtomicReference<>();
+        try (SkipSubscription subscription = firstManager.observe(feedId, episodeId, snapshot -> {
+            if (snapshot.status == SkipAnalysisStatus.READY) {
+                firstResult.set(snapshot);
+                completed.countDown();
+            }
+        })) {
+            SkipTask first = firstManager.analyze(feedId, episodeId, fileUri, 60_000, 0, SkipPriority.BACKGROUND);
+            assertTrue(completed.await(10, TimeUnit.SECONDS));
+            assertEquals(59_500, firstResult.get().durationMs);
+            assertEquals(2, firstResult.get().occurrences.size());
+            assertTrue(first.isDone());
+        }
+        File cacheFile = new File(new File(context.getCacheDir(), "skip-analysis"),
+                SkipStorageKey.digest(feedId + "\n" + episodeId) + ".json");
+        assertTrue(cacheFile.exists());
+        int callsAfterFirst = AudioDecoderShadow.calls.get();
+
+        SkipManager restartedManager = SkipManager.createForTest(context);
+        CountDownLatch restoredLatch = new CountDownLatch(1);
+        AtomicReference<SkipAnalysisSnapshot> restoredSnapshot = new AtomicReference<>();
+        try (SkipSubscription subscription = restartedManager.observe(feedId, episodeId, snapshot -> {
+            if (snapshot.status == SkipAnalysisStatus.READY) {
+                restoredSnapshot.set(snapshot);
+                restoredLatch.countDown();
+            }
+        })) {
+            restartedManager.restoreAnalysis(feedId, episodeId, fileUri, 60_000);
+            assertTrue(restoredLatch.await(10, TimeUnit.SECONDS));
+            assertEquals(2, restoredSnapshot.get().occurrences.size());
+            assertEquals(59_500, restoredSnapshot.get().durationMs);
+        }
+
+        SkipManager thirdManager = SkipManager.createForTest(context);
+        CountDownLatch reused = new CountDownLatch(1);
+        AtomicReference<SkipAnalysisSnapshot> secondResult = new AtomicReference<>();
+        try (SkipSubscription subscription = thirdManager.observe(feedId, episodeId, snapshot -> {
+            if (snapshot.status == SkipAnalysisStatus.READY) {
+                secondResult.set(snapshot);
+                reused.countDown();
+            }
+        })) {
+            SkipTask second = thirdManager.analyzeForPlayback(feedId, episodeId, fileUri, 60_200, 0,
+                    SkipPriority.CURRENT_PLAYBACK);
+            assertTrue(reused.await(10, TimeUnit.SECONDS));
+            assertEquals(2, secondResult.get().occurrences.size());
+            assertEquals(callsAfterFirst, AudioDecoderShadow.calls.get());
+            assertTrue(second.isDone());
+        }
+        assertTrue(audioFile.delete());
+    }
+
+    @Test
+    public void localRetryNeverReplacesUsableStartWithLateStartResult() throws Exception {
+        SkipAudioDecoder.DecodedAudio usableIncomplete = new SkipAudioDecoder.DecodedAudio(
+                1_000, new float[8_000], 1_000, false);
+        SkipAudioDecoder.DecodedAudio lateRetry = new SkipAudioDecoder.DecodedAudio(
+                1_500, new float[16_000], 2_000, true);
+        SkipAudioDecoder.DecodedAudio goodRetry = new SkipAudioDecoder.DecodedAudio(
+                1_000, new float[16_000], 2_000, true);
+        SkipAudioDecoder.DecodedAudio lateOriginal = new SkipAudioDecoder.DecodedAudio(
+                1_500, new float[16_000], 2_000, false);
+
+        assertFalse(SkipManager.shouldUseLocalRetryResult(1_000, usableIncomplete, lateRetry));
+        assertTrue(SkipManager.shouldUseLocalRetryResult(1_000, usableIncomplete, goodRetry));
+        assertTrue(SkipManager.shouldUseLocalRetryResult(1_000, lateOriginal, usableIncomplete));
+
+        String feedId = UUID.randomUUID().toString();
+        manager.saveRule(feedId, rule);
+        AudioDecoderShadow.lateStartOnSecondDecode = true;
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicReference<SkipAnalysisSnapshot> result = new AtomicReference<>();
+        try (SkipSubscription subscription = manager.observe(feedId, "late-retry", snapshot -> {
+            if (snapshot.status == SkipAnalysisStatus.READY || snapshot.status == SkipAnalysisStatus.ERROR) {
+                result.set(snapshot);
+                completed.countDown();
+            }
+        })) {
+            manager.analyze(feedId, "late-retry", Uri.parse("/skip-tests/late-retry.mp3"),
+                    60_000, 0, SkipPriority.CURRENT_PLAYBACK);
+            assertTrue(completed.await(10, TimeUnit.SECONDS));
+            assertEquals(SkipAnalysisStatus.READY, result.get().status);
+            assertEquals(2, result.get().occurrences.size());
+        }
+    }
+
+    @Test
     public void ruleTestStopsAfterFirstOccurrence() throws Exception {
         assertRuleTestStopsEarly(false);
     }
@@ -320,6 +422,8 @@ public class SkipAnalysisContinuationTest {
         private static volatile boolean incompleteAllDecodes;
         private static volatile boolean incompleteLaterWindow;
         private static volatile int incompleteLaterWindowRemaining;
+        private static volatile boolean lateStartOnSecondDecode;
+        private static volatile long eofDurationMs = -1;
         private static volatile boolean blockSecondDecode;
         private static volatile CountDownLatch secondDecodeEntered;
         private static volatile CountDownLatch secondDecodeRelease;
@@ -368,6 +472,23 @@ public class SkipAnalysisContinuationTest {
                 return new SkipAudioDecoder.DecodedAudio(startMs,
                         Arrays.copyOfRange(audio, (int) startMs * 8, decodedEndMs * 8), decodedEndMs - startMs,
                         false);
+            }
+            if (lateStartOnSecondDecode && call == 0) {
+                int decodedEndMs = Math.max((int) startMs, (int) endMs - 5_000);
+                return new SkipAudioDecoder.DecodedAudio(startMs,
+                        Arrays.copyOfRange(audio, (int) startMs * 8, decodedEndMs * 8), decodedEndMs - startMs,
+                        false);
+            }
+            if (lateStartOnSecondDecode && call == 1) {
+                int lateStart = (int) startMs + 500;
+                return new SkipAudioDecoder.DecodedAudio(lateStart,
+                        Arrays.copyOfRange(audio, lateStart * 8, (int) endMs * 8), endMs - lateStart, true);
+            }
+            if (eofDurationMs > 0 && endMs >= eofDurationMs) {
+                int clampedEnd = (int) Math.min(endMs, eofDurationMs);
+                return new SkipAudioDecoder.DecodedAudio(startMs,
+                        Arrays.copyOfRange(audio, (int) startMs * 8, clampedEnd * 8),
+                        Math.max(0, clampedEnd - startMs), true, true);
             }
             if (incompleteFirstDecode && call < 2) {
                 int decodedEndMs = Math.max((int) startMs, (int) endMs - 5_000);

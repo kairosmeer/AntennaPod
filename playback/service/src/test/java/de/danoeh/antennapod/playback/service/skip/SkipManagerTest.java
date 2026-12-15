@@ -3,13 +3,23 @@ package de.danoeh.antennapod.playback.service.skip;
 import android.content.Context;
 import android.net.Uri;
 import androidx.test.core.app.ApplicationProvider;
+import de.danoeh.antennapod.model.feed.Feed;
+import de.danoeh.antennapod.model.feed.FeedItem;
+import de.danoeh.antennapod.model.feed.FeedMedia;
+import de.danoeh.antennapod.storage.database.PodDBAdapter;
+import de.danoeh.antennapod.storage.preferences.UserPreferences;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -189,17 +199,156 @@ public class SkipManagerTest {
         String feedId = UUID.randomUUID().toString();
         Uri source = Uri.parse("/skip-tests/background-analysis.mp3");
         CountDownLatch ready = new CountDownLatch(1);
+        AtomicInteger analyzingCount = new AtomicInteger();
         try (SkipSubscription subscription = manager.observe(feedId, "episode", snapshot -> {
-            if (snapshot.status == SkipAnalysisStatus.NO_MATCHES) {
+            if (snapshot.status == SkipAnalysisStatus.ANALYZING) {
+                analyzingCount.incrementAndGet();
+            } else if (snapshot.status == SkipAnalysisStatus.NO_MATCHES) {
                 ready.countDown();
             }
         })) {
             SkipTask background = manager.analyze(feedId, "episode", source, 60_000, 0,
                     SkipPriority.BACKGROUND);
             assertTrue(ready.await(5, TimeUnit.SECONDS));
-            assertSame(background, manager.analyzeForPlayback(feedId, "episode", source, 60_000, 0,
+            assertTrue(background.isDone());
+            SkipTask playback = manager.analyzeForPlayback(feedId, "episode", source, 60_000, 0,
+                    SkipPriority.CURRENT_PLAYBACK);
+            assertTrue(playback.isDone());
+            assertFalse(playback.isCancelled());
+            assertSame(playback, manager.analyzeForPlayback(feedId, "episode", source, 60_000, 0,
                     SkipPriority.CURRENT_PLAYBACK));
+            assertEquals(1, analyzingCount.get());
         }
+    }
+
+    @Test
+    public void backgroundCancelDoesNotCancelPromotedOrOwnedPlaybackTask() {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipManager manager = SkipManager.getInstance(context);
+        String feedId = UUID.randomUUID().toString();
+        Uri source = Uri.parse("/skip-tests/background-promoted.mp3");
+        synchronized (manager) {
+            SkipTask background = manager.analyze(feedId, "episode", source, 60_000, 0,
+                    SkipPriority.BACKGROUND);
+            SkipTask playback = manager.analyzeForPlayback(feedId, "episode", source, 60_000, 0,
+                    SkipPriority.CURRENT_PLAYBACK);
+            assertFalse(background.cancel());
+            assertFalse(playback.isCancelled());
+            assertTrue(background.isCancelled());
+
+            SkipTask secondBackground = manager.analyze(feedId, "episode", source, 60_000, 0,
+                    SkipPriority.BACKGROUND);
+            assertFalse(secondBackground.cancel());
+            assertFalse(playback.isCancelled());
+            playback.cancel();
+            assertTrue(playback.isCancelled());
+        }
+    }
+
+    @Test
+    public void backgroundCancelStillCancelsUnpromotedBackgroundTask() {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipManager manager = SkipManager.getInstance(context);
+        String feedId = UUID.randomUUID().toString();
+        Uri source = Uri.parse("/skip-tests/background-unpromoted.mp3");
+        synchronized (manager) {
+            SkipTask background = manager.analyze(feedId, "episode", source, 60_000, 0,
+                    SkipPriority.BACKGROUND);
+            assertTrue(background.cancel());
+            assertTrue(background.isCancelled());
+        }
+    }
+
+    @Test
+    public void hasEnabledRulesTracksEnabledState() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipManager manager = SkipManager.getInstance(context);
+        String feedId = UUID.randomUUID().toString();
+        assertFalse(manager.hasEnabledRules(feedId));
+        SkipRule rule = disabledRule();
+        manager.saveRule(feedId, rule);
+        assertFalse(manager.hasEnabledRules(feedId));
+        manager.saveRule(feedId, rule.withEnabled(true));
+        assertTrue(manager.hasEnabledRules(feedId));
+        manager.deleteRule(feedId, rule.id);
+        assertFalse(manager.hasEnabledRules(feedId));
+    }
+
+    @Test
+    public void getRulesUsesInMemoryCacheAndDeleteRulesForFeedClearsDiskAndCache() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipManager manager = SkipManager.createForTest(context);
+        String feedId = UUID.randomUUID().toString();
+        SkipRule rule = disabledRule().withEnabled(true);
+        manager.saveRule(feedId, rule);
+
+        File storeFile = new File(new File(context.getFilesDir(), "skip-rules"),
+                SkipStorageKey.digest(feedId) + ".json");
+        assertTrue(storeFile.exists());
+        assertTrue(storeFile.delete());
+        assertEquals(1, manager.getRules(feedId).size());
+
+        manager.saveRule(feedId, rule);
+        assertTrue(storeFile.exists());
+        manager.deleteRulesForFeed(feedId);
+        assertTrue(manager.getRules(feedId).isEmpty());
+        assertFalse(storeFile.exists());
+        assertTrue(new SkipRuleStore(context).read(feedId).rules.isEmpty());
+    }
+
+    @Test
+    public void saveAndDeleteRuleRecoverFromCorruptAndUnsupportedStoreFiles() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipManager manager = SkipManager.createForTest(context);
+        File rulesDir = new File(context.getFilesDir(), "skip-rules");
+
+        String corruptFeedId = UUID.randomUUID().toString();
+        File corruptFile = new File(rulesDir, SkipStorageKey.digest(corruptFeedId) + ".json");
+        try (FileOutputStream output = new FileOutputStream(corruptFile)) {
+            output.write("{corrupt json".getBytes(StandardCharsets.UTF_8));
+        }
+        SkipRule rule = disabledRule().withEnabled(true);
+        manager.saveRule(corruptFeedId, rule);
+        assertEquals(1, manager.getRulesOrThrow(corruptFeedId).size());
+        assertEquals(rule.id, new SkipRuleStore(context).read(corruptFeedId).rules.get(0).id);
+
+        String legacyFeedId = UUID.randomUUID().toString();
+        File legacyFile = new File(rulesDir, SkipStorageKey.digest(legacyFeedId) + ".json");
+        try (FileOutputStream output = new FileOutputStream(legacyFile)) {
+            output.write("{\"version\":1,\"rules\":[]}".getBytes(StandardCharsets.UTF_8));
+        }
+        manager.deleteRule(legacyFeedId, "missing");
+        assertTrue(manager.getRulesOrThrow(legacyFeedId).isEmpty());
+        assertTrue(new SkipRuleStore(context).read(legacyFeedId).rules.isEmpty());
+    }
+
+    @Test
+    public void schedulerSkipsEnqueueWithoutEnabledRulesAndDeletesRulesOnRemoveFeed() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        UserPreferences.init(context);
+        PodDBAdapter.init(context);
+        PodDBAdapter.deleteDatabase();
+        Feed feed = new Feed("https://example.com/feed.xml", null, "Test Feed");
+        FeedItem item = new FeedItem(0, "Episode", "guid-1", "https://example.com/ep1",
+                new Date(), FeedItem.UNPLAYED, feed);
+        FeedMedia media = new FeedMedia(item, "https://example.com/ep1.mp3", 1024, "audio/mpeg");
+        item.setMedia(media);
+        feed.setItems(new ArrayList<>(Collections.singletonList(item)));
+        PodDBAdapter adapter = PodDBAdapter.getInstance();
+        adapter.open();
+        adapter.setCompleteFeed(feed);
+        adapter.close();
+
+        SkipAnalysisSchedulerImpl scheduler = new SkipAnalysisSchedulerImpl();
+        String feedId = String.valueOf(feed.getId());
+        assertFalse(scheduler.hasEnabledRules(context, feedId));
+        scheduler.enqueue(context, media.getId());
+
+        SkipManager manager = SkipManager.getInstance(context);
+        manager.saveRule(feedId, disabledRule().withEnabled(true));
+        assertTrue(scheduler.hasEnabledRules(context, feedId));
+        scheduler.removeFeed(context, feedId);
+        assertFalse(scheduler.hasEnabledRules(context, feedId));
     }
 
     @Test

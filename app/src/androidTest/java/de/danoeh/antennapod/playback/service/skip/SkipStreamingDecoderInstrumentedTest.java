@@ -28,7 +28,6 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -228,7 +227,7 @@ public class SkipStreamingDecoderInstrumentedTest {
         List<File> spans = new ArrayList<>();
         collectCapturedSpans(fixture, spans);
         assumeTrue(!spans.isEmpty());
-        spans.sort(Comparator.comparingLong(SkipStreamingDecoderInstrumentedTest::capturedOffset));
+        Collections.sort(spans, (first, second) -> Long.compare(capturedOffset(first), capturedOffset(second)));
         for (File span : spans) {
             byte[] bytes = readFile(span);
             writeCache(cache, registration.cacheKey, capturedOffset(span), bytes, 0, bytes.length);

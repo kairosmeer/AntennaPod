@@ -227,8 +227,10 @@ public class ExoPlayerUtils {
         }
 
         static final class CaptureHttpDataSource implements DataSource {
+            private static final int MAX_REDIRECTS = 5;
             private final String authHeader;
             private final ConnectionFactory connectionFactory;
+            private final Object closeLock = new Object();
             private volatile HttpURLConnection connection;
             private volatile InputStream input;
             private volatile boolean closed;
@@ -251,40 +253,127 @@ public class ExoPlayerUtils {
             @Override
             public long open(DataSpec dataSpec) throws IOException {
                 uri = dataSpec.uri;
-                connection = connectionFactory.open(new URL(uri.toString()));
-                if (closed || Thread.currentThread().isInterrupted()) {
-                    connection.disconnect();
-                    throw new InterruptedIOException("Audio clip capture was interrupted");
+                URL initialUrl = new URL(uri.toString());
+                URL currentUrl = initialUrl;
+                for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+                    if (closed || Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedIOException("Audio clip capture was interrupted");
+                    }
+                    HttpURLConnection conn = connectionFactory.open(currentUrl);
+                    synchronized (closeLock) {
+                        if (closed || Thread.currentThread().isInterrupted()) {
+                            conn.disconnect();
+                            throw new InterruptedIOException("Audio clip capture was interrupted");
+                        }
+                        connection = conn;
+                    }
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(DefaultHttpDataSource.DEFAULT_CONNECT_TIMEOUT_MILLIS);
+                    conn.setReadTimeout(DefaultHttpDataSource.DEFAULT_READ_TIMEOUT_MILLIS);
+                    conn.setRequestProperty("User-Agent", UserAgentInterceptor.USER_AGENT);
+                    conn.setRequestProperty("Accept-Encoding", "identity");
+                    if (authHeader != null && shouldSendAuthHeader(initialUrl, currentUrl)) {
+                        conn.setRequestProperty("Authorization", authHeader);
+                    }
+                    if (dataSpec.position != 0 || dataSpec.length != C.LENGTH_UNSET) {
+                        String end = dataSpec.length == C.LENGTH_UNSET ? ""
+                                : Long.toString(dataSpec.position + dataSpec.length - 1);
+                        conn.setRequestProperty("Range", "bytes=" + dataSpec.position + "-" + end);
+                    }
+                    conn.connect();
+                    if (closed || Thread.currentThread().isInterrupted()) {
+                        close();
+                        throw new InterruptedIOException("Audio clip capture was interrupted");
+                    }
+                    int responseCode = conn.getResponseCode();
+                    if (isRedirect(responseCode)) {
+                        String location = conn.getHeaderField("Location");
+                        disconnectRedirect(conn);
+                        if (redirects == MAX_REDIRECTS) {
+                            close();
+                            throw new IOException("Too many redirects");
+                        }
+                        if (location == null || location.isEmpty()) {
+                            close();
+                            throw new IOException("HTTP redirect missing Location header: " + responseCode);
+                        }
+                        URL nextUrl = new URL(currentUrl, location);
+                        String protocol = nextUrl.getProtocol();
+                        if (!"http".equalsIgnoreCase(protocol) && !"https".equalsIgnoreCase(protocol)) {
+                            close();
+                            throw new IOException("Unsupported redirect protocol: " + protocol);
+                        }
+                        currentUrl = nextUrl;
+                        uri = Uri.parse(currentUrl.toString());
+                        continue;
+                    }
+                    if (responseCode < 200 || responseCode > 299) {
+                        close();
+                        throw new IOException("HTTP response code: " + responseCode);
+                    }
+                    if (dataSpec.position > 0 && responseCode != HttpURLConnection.HTTP_PARTIAL) {
+                        close();
+                        throw new IOException("HTTP server does not support range requests");
+                    }
+                    InputStream openedInput = conn.getInputStream();
+                    synchronized (closeLock) {
+                        if (closed || Thread.currentThread().isInterrupted()) {
+                            if (connection == conn) {
+                                connection = null;
+                            }
+                            closeQuietly(openedInput, conn);
+                            throw new InterruptedIOException("Audio clip capture was interrupted");
+                        }
+                        input = openedInput;
+                    }
+                    remaining = dataSpec.length;
+                    return remaining;
                 }
-                connection.setConnectTimeout(DefaultHttpDataSource.DEFAULT_CONNECT_TIMEOUT_MILLIS);
-                connection.setReadTimeout(DefaultHttpDataSource.DEFAULT_READ_TIMEOUT_MILLIS);
-                connection.setRequestProperty("User-Agent", UserAgentInterceptor.USER_AGENT);
-                connection.setRequestProperty("Accept-Encoding", "identity");
-                if (authHeader != null) {
-                    connection.setRequestProperty("Authorization", authHeader);
+                close();
+                throw new IOException("Too many redirects");
+            }
+
+            private void disconnectRedirect(HttpURLConnection conn) {
+                synchronized (closeLock) {
+                    if (connection == conn) {
+                        connection = null;
+                    }
                 }
-                if (dataSpec.position != 0 || dataSpec.length != C.LENGTH_UNSET) {
-                    String end = dataSpec.length == C.LENGTH_UNSET ? ""
-                            : Long.toString(dataSpec.position + dataSpec.length - 1);
-                    connection.setRequestProperty("Range", "bytes=" + dataSpec.position + "-" + end);
+                conn.disconnect();
+            }
+
+            private static boolean isRedirect(int responseCode) {
+                return responseCode == HttpURLConnection.HTTP_MOVED_PERM
+                        || responseCode == HttpURLConnection.HTTP_MOVED_TEMP
+                        || responseCode == HttpURLConnection.HTTP_SEE_OTHER
+                        || responseCode == 307
+                        || responseCode == 308;
+            }
+
+            private static boolean shouldSendAuthHeader(URL initialUrl, URL currentUrl) {
+                if (initialUrl == currentUrl) {
+                    return true;
                 }
-                connection.connect();
-                if (closed || Thread.currentThread().isInterrupted()) {
-                    close();
-                    throw new InterruptedIOException("Audio clip capture was interrupted");
+                boolean sameHost = initialUrl.getHost() != null
+                        && initialUrl.getHost().equalsIgnoreCase(currentUrl.getHost());
+                boolean downgrade = "https".equalsIgnoreCase(initialUrl.getProtocol())
+                        && "http".equalsIgnoreCase(currentUrl.getProtocol());
+                return sameHost && !downgrade;
+            }
+
+            private static void closeQuietly(InputStream closingInput, HttpURLConnection closingConnection) {
+                try {
+                    if (closingInput != null) {
+                        closingInput.close();
+                    }
+                } catch (IOException | RuntimeException expected) {
                 }
-                int responseCode = connection.getResponseCode();
-                if (responseCode < 200 || responseCode > 299) {
-                    close();
-                    throw new IOException("HTTP response code: " + responseCode);
+                try {
+                    if (closingConnection != null) {
+                        closingConnection.disconnect();
+                    }
+                } catch (RuntimeException expected) {
                 }
-                if (dataSpec.position > 0 && responseCode != HttpURLConnection.HTTP_PARTIAL) {
-                    close();
-                    throw new IOException("HTTP server does not support range requests");
-                }
-                input = connection.getInputStream();
-                remaining = dataSpec.length;
-                return remaining;
             }
 
             @Override
@@ -292,7 +381,11 @@ public class ExoPlayerUtils {
                 if (remaining == 0) {
                     return C.RESULT_END_OF_INPUT;
                 }
-                int read = input.read(buffer, offset,
+                InputStream currentInput = input;
+                if (closed || currentInput == null) {
+                    throw new InterruptedIOException("Audio clip capture was interrupted");
+                }
+                int read = currentInput.read(buffer, offset,
                         remaining == C.LENGTH_UNSET ? length : (int) Math.min(length, remaining));
                 if (read > 0 && remaining != C.LENGTH_UNSET) {
                     remaining -= read;
@@ -311,12 +404,16 @@ public class ExoPlayerUtils {
             }
 
             @Override
-            public synchronized void close() throws IOException {
-                closed = true;
-                InputStream closingInput = input;
-                HttpURLConnection closingConnection = connection;
-                input = null;
-                connection = null;
+            public void close() throws IOException {
+                InputStream closingInput;
+                HttpURLConnection closingConnection;
+                synchronized (closeLock) {
+                    closed = true;
+                    closingInput = input;
+                    closingConnection = connection;
+                    input = null;
+                    connection = null;
+                }
                 try {
                     try {
                         if (closingInput != null) {
