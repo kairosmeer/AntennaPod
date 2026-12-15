@@ -35,6 +35,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 import de.danoeh.antennapod.event.FeedItemEvent;
 import de.danoeh.antennapod.event.FeedListUpdateEvent;
@@ -49,7 +50,6 @@ import de.danoeh.antennapod.model.feed.FeedItem;
 import de.danoeh.antennapod.model.feed.FeedMedia;
 import de.danoeh.antennapod.model.feed.FeedPreferences;
 import de.danoeh.antennapod.model.feed.SortOrder;
-import de.danoeh.antennapod.model.playback.Playable;
 import de.danoeh.antennapod.net.sync.serviceinterface.EpisodeAction;
 
 /**
@@ -407,7 +407,7 @@ public class DBWriter {
             List<FeedItem> updatedItems = new ArrayList<>();
             ItemEnqueuePositionCalculator positionCalculator =
                     new ItemEnqueuePositionCalculator(UserPreferences.getEnqueueLocation());
-            Playable currentlyPlaying = DBReader.getFeedMedia(PlaybackPreferences.getCurrentlyPlayingFeedMediaId());
+            FeedMedia currentlyPlaying = DBReader.getFeedMedia(PlaybackPreferences.getCurrentlyPlayingFeedMediaId());
             int insertPosition = positionCalculator.calcPosition(queue, currentlyPlaying);
             for (FeedItem item : items) {
                 if (itemListContains(queue, item.getId())) {
@@ -892,13 +892,30 @@ public class DBWriter {
                         SortOrder.DATE_NEW_OLD, 0, Integer.MAX_VALUE);
                 for (FeedItem item : feed.getItems()) {
                     if (item.isPlayed()) {
-                        SynchronizationQueue.getInstance().enqueueEpisodePlayed(item.getMedia(), true);
+                        SynchronizationQueue.getInstance().enqueueEpisodePlayed(item.getMedia(), -1, true);
                     }
+                }
+                // IDs are not reused, so 1 is the first feed ever added
+                if (feed.getId() == 1 && UserPreferences.getFirstSubscriptionTime() == 0) {
+                    UserPreferences.setFirstSubscriptionTime(System.currentTimeMillis());
+                }
+                if (isWithinFirstSubscriptionHour()) {
+                    List<FeedItem> newItems = new ArrayList<>();
+                    for (FeedItem item : feed.getItems().subList(0, Math.min(3, feed.getItems().size()))) {
+                        if (!item.isPlayed()) {
+                            newItems.add(item);
+                        }
+                    }
+                    markItemsPlayed(FeedItem.NEW, false, newItems);
                 }
             }
             adapter.close();
             EventBus.getDefault().post(new FeedListUpdateEvent(feed));
         });
+    }
+
+    private static boolean isWithinFirstSubscriptionHour() {
+        return System.currentTimeMillis() - UserPreferences.getFirstSubscriptionTime() < TimeUnit.HOURS.toMillis(1);
     }
 
     /**

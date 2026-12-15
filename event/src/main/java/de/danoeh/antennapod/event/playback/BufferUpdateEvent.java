@@ -27,16 +27,8 @@ public class BufferUpdateEvent {
         return new BufferUpdateEvent(PROGRESS_ENDED);
     }
 
-    public static BufferUpdateEvent progressUpdate(float progress) {
-        return new BufferUpdateEvent(progress);
-    }
-
     public static BufferUpdateEvent bufferedPositionUpdate(long bufferedPosition, long duration) {
         return new BufferUpdateEvent(bufferedPosition, duration);
-    }
-
-    public float getProgress() {
-        return progress;
     }
 
     public long getBufferedPosition() {
