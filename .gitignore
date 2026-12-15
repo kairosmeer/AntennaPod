@@ -27,6 +27,9 @@ libs
 gradle.properties
 *.keystore
 *.p12
+*.jks
+keystore
+signing.properties
 .vscode
 .cursor
 *.hprof

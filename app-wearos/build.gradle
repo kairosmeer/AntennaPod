@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -5,6 +7,30 @@ plugins {
 }
 apply from: "../common.gradle"
 apply from: "../playFlavor.gradle"
+
+def signingProperties = new Properties()
+def signingPropertiesFile = rootProject.file("signing.properties")
+if (signingPropertiesFile.exists()) {
+    signingPropertiesFile.withInputStream { stream ->
+        signingProperties.load(stream)
+    }
+}
+
+def resolveSigningValue = { String propName, String envName, String defaultValue = null ->
+    def candidates = [
+        project.findProperty(propName),
+        System.getenv(envName),
+        signingProperties.getProperty(propName),
+        signingProperties.getProperty(envName)
+    ]
+    def matched = candidates.find { it != null && !it.toString().isEmpty() }
+    matched != null ? matched.toString() : defaultValue
+}
+
+def resolveKeystoreFile = { String path ->
+    def moduleFile = file(path)
+    moduleFile.exists() ? moduleFile : rootProject.file(path)
+}
 
 android {
     namespace "de.danoeh.antennapod.wearos"
@@ -22,10 +48,20 @@ android {
         releaseConfig {
             enableV1Signing true
             enableV2Signing true
-            storeFile file(project.getProperties().getOrDefault("releaseStoreFile", "keystore"))
-            storePassword project.getProperties().getOrDefault("releaseStorePassword", "password")
-            keyAlias project.getProperties().getOrDefault("releaseKeyAlias", "alias")
-            keyPassword project.getProperties().getOrDefault("releaseKeyPassword", "password")
+            def releaseStoreFilePath = resolveSigningValue("releaseStoreFile", "RELEASE_STORE_FILE")
+            storeFile releaseStoreFilePath != null ? resolveKeystoreFile(releaseStoreFilePath) : file("keystore")
+            storePassword resolveSigningValue("releaseStorePassword", "RELEASE_STORE_PASSWORD", "password")
+            keyAlias resolveSigningValue("releaseKeyAlias", "RELEASE_KEY_ALIAS", "alias")
+            keyPassword resolveSigningValue("releaseKeyPassword", "RELEASE_KEY_PASSWORD", "password")
+        }
+        def debugStoreFilePath = resolveSigningValue("debugStoreFile", "DEBUG_STORE_FILE")
+        if (debugStoreFilePath != null) {
+            debug {
+                storeFile resolveKeystoreFile(debugStoreFilePath)
+                storePassword resolveSigningValue("debugStorePassword", "DEBUG_STORE_PASSWORD", "android")
+                keyAlias resolveSigningValue("debugKeyAlias", "DEBUG_KEY_ALIAS", "androiddebugkey")
+                keyPassword resolveSigningValue("debugKeyPassword", "DEBUG_KEY_PASSWORD", "android")
+            }
         }
     }
 
