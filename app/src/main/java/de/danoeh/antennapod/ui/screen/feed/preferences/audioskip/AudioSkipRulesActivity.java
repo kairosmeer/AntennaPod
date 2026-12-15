@@ -1,5 +1,7 @@
 package de.danoeh.antennapod.ui.screen.feed.preferences.audioskip;
 
+import android.content.Context;
+import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -31,7 +33,6 @@ import com.google.android.material.materialswitch.MaterialSwitch;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.UUID;
 
 import de.danoeh.antennapod.R;
@@ -61,6 +62,9 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     public static final String EXTRA_EPISODE_URI = "episodeUri";
     public static final String EXTRA_POSITION = "position";
     public static final String EXTRA_DURATION = "duration";
+    public static final String EXTRA_RULE_ID = "ruleId";
+    public static final String EXTRA_TARGET_MARKER = "targetMarker";
+    private static final long DEFAULT_MISSING_MARKER_OFFSET_MS = 15_000;
 
     private static final String STATE_SCREEN = "screen";
     private static final String STATE_RULE_ID = "ruleId";
@@ -144,10 +148,14 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
             finish();
             return;
         }
+        String targetRuleId = getIntent().getStringExtra(EXTRA_RULE_ID);
+        String targetMarkerName = getIntent().getStringExtra(EXTRA_TARGET_MARKER);
         if (state != null && "editor".equals(state.getString(STATE_SCREEN))) {
             editingExistingRule = state.getBoolean(STATE_EXISTING_RULE, false);
             draft = ruleFromState(state);
             showEditor();
+        } else if (targetRuleId != null && !targetRuleId.isEmpty()) {
+            openExistingRuleForMarker(targetRuleId, parseTargetMarker(targetMarkerName));
         } else if (playerOrigin) {
             editingExistingRule = false;
             draft = new SkipRule(UUID.randomUUID().toString(), "", true,
@@ -160,6 +168,95 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         } else {
             showRules();
         }
+    }
+
+    public static Intent createEditRuleMarkerIntent(Context context, long feedId, String ruleId,
+                                                    SkipMarker targetMarker, long episodeId,
+                                                    Uri episodeUri, long positionMs, long durationMs) {
+        Intent intent = new Intent(context, AudioSkipRulesActivity.class);
+        intent.putExtra(EXTRA_FEED_ID, feedId);
+        intent.putExtra(EXTRA_PLAYER_ORIGIN, true);
+        intent.putExtra(EXTRA_RULE_ID, ruleId);
+        intent.putExtra(EXTRA_TARGET_MARKER, targetMarker.name());
+        intent.putExtra(EXTRA_EPISODE_ID, episodeId);
+        intent.putExtra(EXTRA_EPISODE_URI, episodeUri.toString());
+        intent.putExtra(EXTRA_POSITION, positionMs);
+        intent.putExtra(EXTRA_DURATION, durationMs);
+        return intent;
+    }
+
+    public static long resolveMissingMarkerPosition(SkipMarker targetMarker, long detectedTimeMs,
+                                                    long currentPlaybackMs, long minDurationMs,
+                                                    long maxDurationMs, long episodeDurationMs) {
+        long duration = Math.max(0, episodeDurationMs);
+        long detected = Math.max(0, Math.min(duration, detectedTimeMs));
+        long offset = Math.max(Math.max(0, minDurationMs), DEFAULT_MISSING_MARKER_OFFSET_MS);
+        if (maxDurationMs > 0 && minDurationMs <= maxDurationMs) {
+            offset = Math.min(offset, maxDurationMs);
+        }
+        if (targetMarker == SkipMarker.START) {
+            if (currentPlaybackMs >= 0 && currentPlaybackMs < detected) {
+                return currentPlaybackMs;
+            }
+            return Math.max(0, detected - offset);
+        }
+        if (currentPlaybackMs > detected && currentPlaybackMs <= duration) {
+            return currentPlaybackMs;
+        }
+        return Math.min(duration, detected + offset);
+    }
+
+    static SkipRule applySampleResult(SkipRule rule, SkipSample sample, int replaceIndex) {
+        List<SkipSample> samples = new ArrayList<>(rule.samples);
+        if (replaceIndex >= 0 && replaceIndex < samples.size()) {
+            samples.set(replaceIndex, sample);
+        } else {
+            samples.add(sample);
+        }
+        SkipRule updated = rule.withSamples(samples);
+        if (updated.type == SkipRule.Type.BETWEEN
+                && sample.marker == SkipMarker.END
+                && updated.useStartAsEnd) {
+            updated = updated.withUseStartAsEnd(false);
+        }
+        return updated;
+    }
+
+    private static SkipMarker parseTargetMarker(@Nullable String name) {
+        if (name == null || name.isEmpty()) {
+            return null;
+        }
+        try {
+            return SkipMarker.valueOf(name);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private void openExistingRuleForMarker(String ruleId, @Nullable SkipMarker targetMarker) {
+        disposables.add(Single.fromCallable(() -> skipManager.getRules(String.valueOf(feedId)))
+                .subscribeOn(Schedulers.computation())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe(result -> {
+                    rules = result;
+                    SkipRule matched = null;
+                    for (SkipRule candidate : result) {
+                        if (candidate.id.equals(ruleId)) {
+                            matched = candidate;
+                            break;
+                        }
+                    }
+                    if (matched == null) {
+                        showRules();
+                        return;
+                    }
+                    editingExistingRule = true;
+                    draft = matched;
+                    showEditor();
+                    if (targetMarker != null) {
+                        openSampleEditor(targetMarker, -1);
+                    }
+                }, this::showError));
     }
 
     @Override
@@ -710,7 +807,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         draft = currentDraft;
         getIntent().putExtra(SampleEditorView.EXTRA_MARKER, marker.name());
         long preferredPosition = playerOrigin ? getIntent().getLongExtra(EXTRA_POSITION, -1) : -1;
-        if (playerOrigin && marker == SkipMarker.END) {
+        if (playerOrigin && !editingExistingRule && marker == SkipMarker.END) {
             for (SkipSample sample : draft.samples) {
                 if (sample.marker == SkipMarker.START && sample.sourcePositionMs >= 0) {
                     preferredPosition = sample.sourcePositionMs;
@@ -724,13 +821,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
                 preferredPosition,
                 playerOrigin ? getIntent().getLongExtra(EXTRA_DURATION, -1) : -1,
                 result -> {
-                    List<SkipSample> samples = new ArrayList<>(this.draft.samples);
-                    if (result.replaceIndex >= 0 && result.replaceIndex < samples.size()) {
-                        samples.set(result.replaceIndex, result.sample);
-                    } else {
-                        samples.add(result.sample);
-                    }
-                    this.draft = this.draft.withSamples(samples);
+                    this.draft = applySampleResult(this.draft, result.sample, result.replaceIndex);
                     initialSampleFlow = false;
                     showEditor();
                 }, this::closeSampleEditor);
@@ -1111,11 +1202,28 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         value %= 3_600_000;
         long minutes = value / 60_000;
         value %= 60_000;
-        long seconds = value / 1_000;
-        long millis = value % 1_000;
-        return hours > 0 ? String.format(Locale.US, "%d:%02d:%02d.%03d", hours, minutes,
-                seconds, millis) : String.format(Locale.US, "%02d:%02d.%03d", minutes,
-                seconds, millis);
+        final long seconds = value / 1_000;
+        final long millis = value % 1_000;
+        StringBuilder builder = new StringBuilder(12);
+        if (hours > 0) {
+            builder.append(hours).append(':');
+        }
+        if (minutes < 10) {
+            builder.append('0');
+        }
+        builder.append(minutes).append(':');
+        if (seconds < 10) {
+            builder.append('0');
+        }
+        builder.append(seconds).append('.');
+        if (millis < 100) {
+            builder.append('0');
+        }
+        if (millis < 10) {
+            builder.append('0');
+        }
+        builder.append(millis);
+        return builder.toString();
     }
 
     private static String formatRegion(long milliseconds) {

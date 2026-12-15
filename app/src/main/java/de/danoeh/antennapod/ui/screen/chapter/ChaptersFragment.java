@@ -1,6 +1,8 @@
 package de.danoeh.antennapod.ui.screen.chapter;
 
+import android.app.Activity;
 import android.app.Dialog;
+import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.TextUtils;
@@ -45,6 +47,7 @@ import de.danoeh.antennapod.storage.database.DBReader;
 import de.danoeh.antennapod.storage.preferences.PlaybackPreferences;
 import de.danoeh.antennapod.ui.chapters.ChapterUtils;
 import de.danoeh.antennapod.ui.common.Converter;
+import de.danoeh.antennapod.ui.screen.feed.preferences.audioskip.AudioSkipRulesActivity;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers;
 import io.reactivex.rxjava3.disposables.Disposable;
@@ -302,13 +305,8 @@ public class ChaptersFragment extends AppCompatDialogFragment {
                     skipAnalysisRows, false);
             TextView rule = row.findViewById(R.id.skipAnalysisDiagnosticRule);
             TextView details = row.findViewById(R.id.skipAnalysisDiagnosticDetails);
-            String ruleName = detection.ruleId;
-            for (SkipRule candidate : rules) {
-                if (candidate.id.equals(detection.ruleId)) {
-                    ruleName = candidate.name;
-                    break;
-                }
-            }
+            final SkipRule matchedRule = findRuleById(rules, detection.ruleId);
+            String ruleName = matchedRule != null ? matchedRule.name : detection.ruleId;
             String time = formatTime(detection.timeMs);
             String role = detection.marker == SkipMarker.START
                     ? getString(R.string.audio_skip_playback_start_marker)
@@ -320,8 +318,74 @@ public class ChaptersFragment extends AppCompatDialogFragment {
                     formatTime(detection.endMs), role, reason)
                     : getString(R.string.audio_skip_playback_diagnostic, time, role, reason));
             row.setContentDescription(details.getText());
+            final SkipMarker targetMarker = missingMarkerTarget(detection, matchedRule);
+            if (targetMarker != null && media != null && skipSourceUri != null
+                    && media.getItem() != null && media.getItem().getFeed() != null) {
+                Button action = row.findViewById(R.id.skipAnalysisDiagnosticAction);
+                action.setText(targetMarker == SkipMarker.END
+                        ? R.string.audio_skip_playback_add_end_marker
+                        : R.string.audio_skip_playback_add_start_marker);
+                action.setVisibility(View.VISIBLE);
+                action.setOnClickListener(v -> openMissingMarkerEditor(matchedRule, detection, targetMarker));
+            }
             skipAnalysisRows.addView(row);
         }
+    }
+
+    @Nullable
+    private static SkipRule findRuleById(List<SkipRule> rules, String ruleId) {
+        for (SkipRule candidate : rules) {
+            if (candidate.id.equals(ruleId)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    static SkipMarker missingMarkerTarget(SkipDetection detection, @Nullable SkipRule rule) {
+        if (detection == null || rule == null || rule.type != SkipRule.Type.BETWEEN) {
+            return null;
+        }
+        if (detection.reason == SkipDetection.Reason.MISSING_END
+                || detection.reason == SkipDetection.Reason.FALLBACK) {
+            return SkipMarker.END;
+        }
+        if (detection.reason == SkipDetection.Reason.MISSING_START) {
+            return SkipMarker.START;
+        }
+        return null;
+    }
+
+    private void openMissingMarkerEditor(SkipRule rule, SkipDetection detection, SkipMarker targetMarker) {
+        final Activity activity = getActivity();
+        final FeedMedia capturedMedia = media;
+        final Uri sourceUri = skipSourceUri;
+        if (activity == null || capturedMedia == null || sourceUri == null
+                || capturedMedia.getItem() == null || capturedMedia.getItem().getFeed() == null) {
+            return;
+        }
+        final long feedId = capturedMedia.getItem().getFeed().getId();
+        final long episodeId = capturedMedia.getItem().getId();
+        PlaybackController.bindToMedia3Service(activity, controller -> {
+            long currentPosition = Math.max(0, controller.getCurrentPosition());
+            long duration = Math.max(controller.getDuration(), capturedMedia.getDuration());
+            long initialPosition = AudioSkipRulesActivity.resolveMissingMarkerPosition(
+                    targetMarker, detection.timeMs, currentPosition,
+                    rule.minDurationMs, rule.maxDurationMs, duration);
+            controller.pause();
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                Intent intent = AudioSkipRulesActivity.createEditRuleMarkerIntent(
+                        activity, feedId, rule.id, targetMarker, episodeId, sourceUri, initialPosition, duration);
+                if (isAdded()) {
+                    dismissAllowingStateLoss();
+                }
+                activity.startActivity(intent);
+            });
+        });
     }
 
     private void retrySkipAnalysis() {

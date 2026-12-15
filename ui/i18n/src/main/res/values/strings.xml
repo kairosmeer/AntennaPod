@@ -34,6 +34,8 @@
     <string name="audio_skip_playback_match_quality">Match: %1$d%%</string>
     <string name="audio_skip_playback_listen">Listen to section</string>
     <string name="audio_skip_playback_jump_to_end">Jump to end</string>
+    <string name="audio_skip_playback_add_end_marker">Add end marker</string>
+    <string name="audio_skip_playback_add_start_marker">Add start marker</string>
     <string name="audio_skip_playback_coverage_accessibility">Analyzed audio from %1$s to %2$s</string>
     <string name="audio_skip_playback_detected_accessibility">Detected automatic skip section from %1$s to %2$s</string>
     <string name="audio_skip_playback_detected_with_quality_accessibility">Detected automatic skip section from %1$s to %2$s, match quality %3$d percent</string>
