@@ -62,6 +62,7 @@ import de.danoeh.antennapod.model.feed.SortOrder;
 import de.danoeh.antennapod.playback.service.skip.SkipManager;
 import de.danoeh.antennapod.playback.service.skip.SkipMarker;
 import de.danoeh.antennapod.playback.service.skip.SkipPreviewPlayer;
+import de.danoeh.antennapod.playback.service.skip.SkipPriority;
 import de.danoeh.antennapod.playback.service.skip.SkipRule;
 import de.danoeh.antennapod.playback.service.skip.SkipSample;
 import de.danoeh.antennapod.playback.service.skip.SkipSampleCallback;
@@ -80,8 +81,10 @@ public final class SampleEditorView extends LinearLayout {
     public static final String EXTRA_MARKER = "marker";
     private static final long LOCAL_WAVEFORM_DEBOUNCE_MS = 90;
     private static final long STREAM_WAVEFORM_DEBOUNCE_MS = 180;
+    private static final long PREFETCH_SETTLE_DELAY_MS = 220;
     private static final int MAX_CACHED_EPISODES = 4;
     private static final int MAX_CHAINED_WAVEFORM_SEGMENTS = 2;
+    private static final int MAX_PREFETCH_CHUNKS = 6;
     private static final long SEEK_STEP_MS = 5_000;
     private static final long END_PREVIEW_PREROLL_MS = 1_500;
     private static final Map<String, SkipWaveformCache> WAVEFORM_CACHES =
@@ -118,10 +121,12 @@ public final class SampleEditorView extends LinearLayout {
     private final List<EpisodeInfo> episodes = new ArrayList<>();
     private final Handler waveformHandler = new Handler(Looper.getMainLooper());
     private final Runnable debouncedWaveformLoad = this::loadWaveform;
+    private final Runnable delayedWaveformPrefetch = this::startWaveformPrefetch;
     private final SkipPlayheadInterpolator playheadInterpolator = new SkipPlayheadInterpolator();
     private final Runnable cursorAnimation = this::onCursorAnimationFrame;
     private Disposable episodesTask;
     private SkipTask waveformTask;
+    private SkipTask prefetchTask;
     private SkipTask sampleTask;
     private Player mediaPlayer;
     private EpisodeInfo episode;
@@ -143,6 +148,7 @@ public final class SampleEditorView extends LinearLayout {
     private boolean keyboardVisible;
     private int fineStep = 100;
     private int waveformGeneration;
+    private int prefetchGeneration;
     private int sampleGeneration;
 
     public SampleEditorView(Context context, long feedId, SkipRule rule, SkipMarker marker, int replaceIndex,
@@ -282,6 +288,7 @@ public final class SampleEditorView extends LinearLayout {
             episodesTask = null;
         }
         cancelWaveformLoad();
+        cancelWaveformPrefetch();
         cancelSampleExtraction();
         releasePreview();
         waveformView.removeCallbacks(cursorAnimation);
@@ -376,6 +383,7 @@ public final class SampleEditorView extends LinearLayout {
     private void selectEpisode(EpisodeInfo value) {
         releasePreview();
         cancelWaveformLoad();
+        cancelWaveformPrefetch();
         cancelSampleExtraction();
         waveformView.setWaveform(null);
         episode = value;
@@ -502,11 +510,13 @@ public final class SampleEditorView extends LinearLayout {
             return;
         }
         waveformHandler.removeCallbacks(debouncedWaveformLoad);
+        cancelWaveformPrefetch();
         applyCachedWaveform(false);
         long end = Math.min(episodeDuration, windowStart + windowLength);
         if (waveformCache != null && waveformCache.missingSpan(windowStart, end, episodeDuration) == null) {
             cancelWaveformLoad();
             updateStreamingCoverageStatus();
+            scheduleWaveformPrefetch();
             return;
         }
         long delayMs = SkipStreamingSource.isStreaming(episode.uri)
@@ -524,10 +534,124 @@ public final class SampleEditorView extends LinearLayout {
         setWaveformLoading(false);
     }
 
+    private void cancelWaveformPrefetch() {
+        waveformHandler.removeCallbacks(delayedWaveformPrefetch);
+        prefetchGeneration++;
+        if (prefetchTask != null) {
+            prefetchTask.cancel();
+            prefetchTask = null;
+        }
+    }
+
+    private void scheduleWaveformPrefetch() {
+        if (episode == null || destroyed || waveformCache == null || waveformLoading || sampleTask != null) {
+            return;
+        }
+        if (SkipStreamingSource.isStreaming(episode.uri) && !SkipStreamingSource.isAvailable(episode.uri)) {
+            return;
+        }
+        waveformHandler.removeCallbacks(delayedWaveformPrefetch);
+        waveformHandler.postDelayed(delayedWaveformPrefetch, PREFETCH_SETTLE_DELAY_MS);
+    }
+
+    private boolean isStreamingPreviewActive() {
+        return episode != null && SkipStreamingSource.isStreaming(episode.uri)
+                && mediaPlayer != null && (playbackRequested || mediaPlayer.isPlaying());
+    }
+
+    private void startWaveformPrefetch() {
+        if (episode == null || destroyed || waveformCache == null || waveformLoading || sampleTask != null
+                || scrubberDragging || waveformView.isInteracting()) {
+            return;
+        }
+        boolean streaming = SkipStreamingSource.isStreaming(episode.uri);
+        if (streaming && !SkipStreamingSource.isAvailable(episode.uri)) {
+            return;
+        }
+        long viewStart = windowStart;
+        long viewEnd = Math.min(episodeDuration, windowStart + windowLength);
+        if (viewEnd <= viewStart || waveformCache.missingSpan(viewStart, viewEnd, episodeDuration) != null) {
+            return;
+        }
+        SkipWaveformCache.Range next = waveformCache.nextPrefetchSpan(
+                viewStart, viewEnd, episodeDuration, streaming);
+        if (next == null) {
+            return;
+        }
+        final int generation = ++prefetchGeneration;
+        if (prefetchTask != null) {
+            prefetchTask.cancel();
+            prefetchTask = null;
+        }
+        prefetchWaveformSegment(next, generation, MAX_PREFETCH_CHUNKS, streaming);
+    }
+
+    private void prefetchWaveformSegment(SkipWaveformCache.Range segment, int generation,
+                                         int remainingChunks, boolean streaming) {
+        if (episode == null || destroyed || generation != prefetchGeneration
+                || waveformLoading || sampleTask != null || scrubberDragging || waveformView.isInteracting()) {
+            return;
+        }
+        if (streaming && !SkipStreamingSource.isAvailable(episode.uri)) {
+            return;
+        }
+        boolean allowNetworkFetch = !streaming || !isStreamingPreviewActive();
+        final SkipWaveformCache targetCache = waveformCache;
+        int points = targetCache != null
+                ? targetCache.recommendedPointCount(segment.startMs, segment.endMs) : 320;
+        prefetchTask = manager.extractWaveform(episode.uri, segment.startMs, segment.endMs, -1, points,
+                SkipPriority.BACKGROUND, allowNetworkFetch, new SkipWaveformCallback() {
+                    @Override
+                    public void onProgress(SkipWaveform waveform) {
+                        post(() -> {
+                            if (destroyed || generation != prefetchGeneration || targetCache == null) {
+                                return;
+                            }
+                            targetCache.put(waveform, false);
+                        });
+                    }
+
+                    @Override
+                    public void onSuccess(SkipWaveform waveform) {
+                        post(() -> {
+                            if (destroyed || generation != prefetchGeneration) {
+                                return;
+                            }
+                            prefetchTask = null;
+                            if (targetCache == null || episode == null) {
+                                return;
+                            }
+                            targetCache.put(waveform, true);
+                            boolean fullSegment = waveform.startMs <= segment.startMs + SkipWaveformCache.BUCKET_MS
+                                    && waveform.endMs >= segment.endMs - SkipWaveformCache.BUCKET_MS;
+                            if (remainingChunks > 1 && fullSegment) {
+                                long viewEnd = Math.min(episodeDuration, windowStart + windowLength);
+                                SkipWaveformCache.Range next = targetCache.nextPrefetchSpan(
+                                        windowStart, viewEnd, episodeDuration, streaming);
+                                if (next != null) {
+                                    prefetchWaveformSegment(next, generation, remainingChunks - 1, streaming);
+                                }
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        post(() -> {
+                            if (destroyed || generation != prefetchGeneration) {
+                                return;
+                            }
+                            prefetchTask = null;
+                        });
+                    }
+                });
+    }
+
     private void loadWaveform() {
         if (episode == null || destroyed) {
             return;
         }
+        cancelWaveformPrefetch();
         final int generation = ++waveformGeneration;
         if (waveformTask != null) {
             waveformTask.cancel();
@@ -546,6 +670,7 @@ public final class SampleEditorView extends LinearLayout {
         if (missing == null) {
             setWaveformLoading(false);
             updateStreamingCoverageStatus();
+            scheduleWaveformPrefetch();
             return;
         }
         loadWaveformSegment(missing, generation, MAX_CHAINED_WAVEFORM_SEGMENTS);
@@ -605,6 +730,9 @@ public final class SampleEditorView extends LinearLayout {
                                 }
                                 setWaveformLoading(false);
                                 updateStreamingCoverageStatus();
+                                if (fullSegment) {
+                                    scheduleWaveformPrefetch();
+                                }
                             } else {
                                 setWaveformLoading(false);
                                 waveformView.setWaveform(waveform);
@@ -764,6 +892,7 @@ public final class SampleEditorView extends LinearLayout {
             setStatus(R.string.audio_skip_stream_sample_download_required, true);
             return;
         }
+        cancelWaveformPrefetch();
         cancelSampleExtraction();
         setStatus("", false);
         final int requestGeneration = sampleGeneration;
@@ -821,6 +950,9 @@ public final class SampleEditorView extends LinearLayout {
         if (episode == null) {
             Toast.makeText(getContext(), R.string.audio_skip_preview_unavailable, Toast.LENGTH_LONG).show();
             return;
+        }
+        if (SkipStreamingSource.isStreaming(episode.uri)) {
+            cancelWaveformPrefetch();
         }
         playbackRequested = true;
         updatePlayButtonState();
@@ -924,6 +1056,10 @@ public final class SampleEditorView extends LinearLayout {
         }
         updatePlayButtonState();
         updateCursorDisplay();
+        if (!destroyed && episode != null && SkipStreamingSource.isStreaming(episode.uri)
+                && !waveformLoading && sampleTask == null) {
+            scheduleWaveformPrefetch();
+        }
     }
 
     private void releasePreview() {
@@ -1169,6 +1305,7 @@ public final class SampleEditorView extends LinearLayout {
     }
 
     void stopPlayback() {
+        cancelWaveformPrefetch();
         releasePreview();
     }
 
@@ -1176,6 +1313,7 @@ public final class SampleEditorView extends LinearLayout {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         if (visibility != VISIBLE && !destroyed) {
+            cancelWaveformPrefetch();
             releasePreview();
         }
     }

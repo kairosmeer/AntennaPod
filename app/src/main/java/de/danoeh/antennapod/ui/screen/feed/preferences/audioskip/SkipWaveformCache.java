@@ -11,6 +11,10 @@ import java.util.Map;
 
 final class SkipWaveformCache {
     static final long BUCKET_MS = 20;
+    static final long LOCAL_PREFETCH_AHEAD_MS = 60_000;
+    static final long LOCAL_PREFETCH_BEHIND_MS = 15_000;
+    static final long STREAM_PREFETCH_AHEAD_MS = 40_000;
+    static final long PREFETCH_CHUNK_MS = 30_000;
     private static final int CHUNK_BUCKETS = 512;
     private static final int MAX_CHUNKS = 256;
     private static final long MIN_DECODE_SPAN_MS = 100;
@@ -64,6 +68,10 @@ final class SkipWaveformCache {
     }
 
     Range missingSpan(long startMs, long endMs, long episodeDurationMs) {
+        return missingSpan(startMs, endMs, episodeDurationMs, MAX_DECODE_SPAN_MS);
+    }
+
+    private Range missingSpan(long startMs, long endMs, long episodeDurationMs, long maxSpanMs) {
         long clampedStart = Math.max(0, startMs);
         long clampedEnd = Math.min(Math.max(0, episodeDurationMs), endMs);
         if (clampedEnd <= clampedStart) {
@@ -99,13 +107,34 @@ final class SkipWaveformCache {
             gapStart = expandedStart;
             gapEnd = expandedEnd;
         }
-        if (gapEnd - gapStart > MAX_DECODE_SPAN_MS) {
-            gapEnd = gapStart + MAX_DECODE_SPAN_MS;
+        long boundedSpan = Math.max(MIN_DECODE_SPAN_MS, Math.min(MAX_DECODE_SPAN_MS, maxSpanMs));
+        if (gapEnd - gapStart > boundedSpan) {
+            gapEnd = gapStart + boundedSpan;
         }
         if (gapEnd - gapStart < MIN_DECODE_SPAN_MS) {
             return null;
         }
         return new Range(gapStart, gapEnd);
+    }
+
+    Range nextPrefetchSpan(long windowStartMs, long windowEndMs, long episodeDurationMs, boolean streaming) {
+        long duration = Math.max(0, episodeDurationMs);
+        if (duration < MIN_DECODE_SPAN_MS) {
+            return null;
+        }
+        long clampedStart = Math.max(0, Math.min(duration, windowStartMs));
+        long clampedEnd = Math.max(clampedStart, Math.min(duration, windowEndMs));
+        long aheadBudget = streaming ? STREAM_PREFETCH_AHEAD_MS : LOCAL_PREFETCH_AHEAD_MS;
+        long aheadEnd = Math.min(duration, clampedEnd + aheadBudget);
+        Range ahead = missingSpan(clampedEnd, aheadEnd, duration, PREFETCH_CHUNK_MS);
+        if (ahead != null) {
+            return ahead;
+        }
+        if (streaming) {
+            return null;
+        }
+        long behindStart = Math.max(0, clampedStart - LOCAL_PREFETCH_BEHIND_MS);
+        return missingSpan(behindStart, clampedStart, duration, PREFETCH_CHUNK_MS);
     }
 
     int recommendedPointCount(long startMs, long endMs) {

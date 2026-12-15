@@ -319,6 +319,107 @@ public class SkipWaveformExtractionTest {
         assertEquals(6, saved.get().fingerprint.frameCount());
     }
 
+    @Test
+    public void cacheOnlyBackgroundWaveformPrefetchSkipsNetworkFetchAndFallback() throws Exception {
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<SkipWaveform> received = new AtomicReference<>();
+        manager.extractWaveform(Uri.parse("skip-cache://prefetch-cache-only"), 20_000, 50_000, -1, 300,
+                SkipPriority.BACKGROUND, false, new SkipWaveformCallback() {
+                    @Override
+                    public void onSuccess(SkipWaveform waveform) {
+                        received.set(waveform);
+                        done.countDown();
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        done.countDown();
+                    }
+                });
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        assertNotNull(received.get());
+        assertEquals(20_000, received.get().startMs);
+        assertEquals(50_000, received.get().endMs);
+        assertFalse(WaveformDecoderShadow.lastFetchMissing);
+        assertEquals(1, WaveformDecoderShadow.waveformCalls.size());
+        assertEquals("20000..50000:false", WaveformDecoderShadow.waveformCalls.get(0));
+
+        WaveformDecoderShadow.reset();
+        WaveformDecoderShadow.failFallback = true;
+        CountDownLatch missDone = new CountDownLatch(1);
+        AtomicReference<Throwable> missError = new AtomicReference<>();
+        manager.extractWaveform(Uri.parse("skip-cache://prefetch-cache-miss"), 50_000, 80_000, 60_000, 300,
+                SkipPriority.BACKGROUND, false, new SkipWaveformCallback() {
+                    @Override
+                    public void onSuccess(SkipWaveform waveform) {
+                        missDone.countDown();
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        missError.set(error);
+                        missDone.countDown();
+                    }
+                });
+        assertTrue(missDone.await(5, TimeUnit.SECONDS));
+        assertTrue(missError.get() instanceof SkipStreamingSource.CacheMissException);
+        assertEquals(1, WaveformDecoderShadow.waveformCalls.size());
+        assertEquals("50000..80000:false", WaveformDecoderShadow.waveformCalls.get(0));
+    }
+
+    @Test
+    public void foregroundWaveformPreemptsQueuedBackgroundPrefetch() throws Exception {
+        WaveformDecoderShadow.blockStarted = new CountDownLatch(2);
+        WaveformDecoderShadow.releaseBlock = new CountDownLatch(1);
+        WaveformDecoderShadow.releaseSecondBlock = new CountDownLatch(1);
+        List<String> completionOrder = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch foregroundDone = new CountDownLatch(1);
+        CountDownLatch backgroundDone = new CountDownLatch(1);
+        try {
+            manager.extractWaveform(Uri.parse("file:///blocker-1.mp3"), 0, 1_000, 100, noopCallback());
+            manager.extractWaveform(Uri.parse("file:///blocker-2.mp3"), 1_000, 2_000, 100, noopCallback());
+            assertTrue(WaveformDecoderShadow.blockStarted.await(5, TimeUnit.SECONDS));
+
+            manager.extractWaveform(Uri.parse("file:///prefetch.mp3"), 20_000, 50_000, -1, 300,
+                    SkipPriority.BACKGROUND, false, new SkipWaveformCallback() {
+                        @Override
+                        public void onSuccess(SkipWaveform waveform) {
+                            completionOrder.add("background");
+                            backgroundDone.countDown();
+                        }
+
+                        @Override
+                        public void onError(Throwable error) {
+                            backgroundDone.countDown();
+                        }
+                    });
+            manager.extractWaveform(Uri.parse("file:///foreground.mp3"), 60_000, 80_000, -1, 300,
+                    SkipPriority.CURRENT_PLAYBACK, true, new SkipWaveformCallback() {
+                        @Override
+                        public void onSuccess(SkipWaveform waveform) {
+                            completionOrder.add("foreground");
+                            foregroundDone.countDown();
+                        }
+
+                        @Override
+                        public void onError(Throwable error) {
+                            foregroundDone.countDown();
+                        }
+                    });
+
+            WaveformDecoderShadow.releaseBlock.countDown();
+            assertTrue(foregroundDone.await(5, TimeUnit.SECONDS));
+            WaveformDecoderShadow.releaseSecondBlock.countDown();
+            assertTrue(backgroundDone.await(5, TimeUnit.SECONDS));
+            assertEquals(2, completionOrder.size());
+            assertEquals("foreground", completionOrder.get(0));
+            assertEquals("background", completionOrder.get(1));
+        } finally {
+            WaveformDecoderShadow.releaseBlock.countDown();
+            WaveformDecoderShadow.releaseSecondBlock.countDown();
+        }
+    }
+
     private static SkipWaveformCallback noopCallback() {
         return new SkipWaveformCallback() {
             @Override
@@ -342,6 +443,7 @@ public class SkipWaveformExtractionTest {
         static volatile boolean sampleFetchMissing;
         static volatile CountDownLatch blockStarted;
         static volatile CountDownLatch releaseBlock;
+        static volatile CountDownLatch releaseSecondBlock;
         static final List<String> waveformCalls = Collections.synchronizedList(new ArrayList<>());
 
         static void reset() {
@@ -354,6 +456,7 @@ public class SkipWaveformExtractionTest {
             sampleFetchMissing = false;
             blockStarted = null;
             releaseBlock = null;
+            releaseSecondBlock = null;
             waveformCalls.clear();
         }
 
@@ -367,7 +470,15 @@ public class SkipWaveformExtractionTest {
             if (throwInterruptedIo) {
                 throw new InterruptedIOException("cancelled");
             }
-            if (blockStarted != null && releaseBlock != null) {
+            if (blockStarted != null && releaseBlock != null && uri.toString().contains("blocker-2")
+                    && releaseSecondBlock != null) {
+                blockStarted.countDown();
+                releaseSecondBlock.await(5, TimeUnit.SECONDS);
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException();
+                }
+            } else if (blockStarted != null && releaseBlock != null
+                    && (!uri.toString().contains("foreground") && !uri.toString().contains("prefetch"))) {
                 blockStarted.countDown();
                 releaseBlock.await(5, TimeUnit.SECONDS);
                 if (Thread.currentThread().isInterrupted()) {

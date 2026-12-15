@@ -108,6 +108,120 @@ public class SkipWaveformCacheTest {
         assertNull(cache.missingSpan(0, 1_000, 60_000));
     }
 
+    @Test
+    public void localPrefetchCoversSixtySecondsAheadInChunksThenFifteenSecondsBehind() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        cache.put(constantWaveform(30_000, 50_000, 1_000, -0.3f, 0.3f), true);
+
+        SkipWaveformCache.Range firstAhead = cache.nextPrefetchSpan(30_000, 50_000, 300_000, false);
+        assertNotNull(firstAhead);
+        assertEquals(50_000, firstAhead.startMs);
+        assertEquals(80_000, firstAhead.endMs);
+        cache.put(constantWaveform(firstAhead.startMs, firstAhead.endMs, 1_500, -0.4f, 0.4f), true);
+
+        SkipWaveformCache.Range secondAhead = cache.nextPrefetchSpan(30_000, 50_000, 300_000, false);
+        assertNotNull(secondAhead);
+        assertEquals(80_000, secondAhead.startMs);
+        assertEquals(110_000, secondAhead.endMs);
+        cache.put(constantWaveform(secondAhead.startMs, secondAhead.endMs, 1_500, -0.5f, 0.5f), true);
+
+        SkipWaveformCache.Range behind = cache.nextPrefetchSpan(30_000, 50_000, 300_000, false);
+        assertNotNull(behind);
+        assertEquals(15_000, behind.startMs);
+        assertEquals(30_000, behind.endMs);
+        cache.put(constantWaveform(behind.startMs, behind.endMs, 750, -0.2f, 0.2f), true);
+
+        assertNull(cache.nextPrefetchSpan(30_000, 50_000, 300_000, false));
+    }
+
+    @Test
+    public void streamingPrefetchCoversFortySecondsAheadOnlyWithoutBehind() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        cache.put(constantWaveform(30_000, 50_000, 1_000, -0.3f, 0.3f), true);
+
+        SkipWaveformCache.Range firstAhead = cache.nextPrefetchSpan(30_000, 50_000, 300_000, true);
+        assertNotNull(firstAhead);
+        assertEquals(50_000, firstAhead.startMs);
+        assertEquals(80_000, firstAhead.endMs);
+        cache.put(constantWaveform(firstAhead.startMs, firstAhead.endMs, 1_500, -0.4f, 0.4f), true);
+
+        SkipWaveformCache.Range secondAhead = cache.nextPrefetchSpan(30_000, 50_000, 300_000, true);
+        assertNotNull(secondAhead);
+        assertEquals(80_000, secondAhead.startMs);
+        assertEquals(90_000, secondAhead.endMs);
+        cache.put(constantWaveform(secondAhead.startMs, secondAhead.endMs, 500, -0.5f, 0.5f), true);
+
+        assertNull(cache.nextPrefetchSpan(30_000, 50_000, 300_000, true));
+        assertFalse(cache.isCovered(15_000, 30_000));
+    }
+
+    @Test
+    public void prefetchClampsToEpisodeBoundsAndSkipsAlreadyCachedRanges() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        cache.put(constantWaveform(80_000, 100_000, 1_000, -0.3f, 0.3f), true);
+        cache.put(constantWaveform(105_000, 110_000, 250, -0.6f, 0.6f), true);
+
+        SkipWaveformCache.Range firstGap = cache.nextPrefetchSpan(80_000, 100_000, 115_000, false);
+        assertNotNull(firstGap);
+        assertEquals(100_000, firstGap.startMs);
+        assertEquals(105_000, firstGap.endMs);
+        cache.put(constantWaveform(firstGap.startMs, firstGap.endMs, 250, -0.4f, 0.4f), true);
+
+        SkipWaveformCache.Range secondGap = cache.nextPrefetchSpan(80_000, 100_000, 115_000, false);
+        assertNotNull(secondGap);
+        assertEquals(110_000, secondGap.startMs);
+        assertEquals(115_000, secondGap.endMs);
+        cache.put(constantWaveform(secondGap.startMs, secondGap.endMs, 250, -0.5f, 0.5f), true);
+
+        SkipWaveformCache.Range behind = cache.nextPrefetchSpan(80_000, 100_000, 115_000, false);
+        assertNotNull(behind);
+        assertEquals(65_000, behind.startMs);
+        assertEquals(80_000, behind.endMs);
+        cache.put(constantWaveform(behind.startMs, behind.endMs, 750, -0.2f, 0.2f), true);
+
+        assertNull(cache.nextPrefetchSpan(80_000, 100_000, 115_000, false));
+
+        SkipWaveformCache startBounded = new SkipWaveformCache();
+        startBounded.put(constantWaveform(5_000, 25_000, 1_000, -0.3f, 0.3f), true);
+        assertNull(startBounded.nextPrefetchSpan(5_000, 25_000, 25_000, true));
+        SkipWaveformCache.Range clampedBehind = startBounded.nextPrefetchSpan(5_000, 25_000, 25_000, false);
+        assertNotNull(clampedBehind);
+        assertEquals(0, clampedBehind.startMs);
+        assertEquals(5_000, clampedBehind.endMs);
+    }
+
+    @Test
+    public void jumpingForwardIntoPrefetchedRangeIsCompleteCacheHit() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        cache.put(constantWaveform(10_000, 30_000, 1_000, -0.2f, 0.2f), true);
+
+        SkipWaveformCache.Range firstChunk = cache.nextPrefetchSpan(10_000, 30_000, 300_000, false);
+        assertNotNull(firstChunk);
+        assertEquals(30_000, firstChunk.startMs);
+        assertEquals(60_000, firstChunk.endMs);
+        cache.put(constantWaveform(30_000, 45_000, 750, -0.5f, 0.6f), false);
+        assertTrue(cache.isCovered(30_000, 44_900));
+        cache.put(constantWaveform(30_000, 60_000, 1_500, -0.5f, 0.6f), true);
+
+        SkipWaveformCache.Range secondChunk = cache.nextPrefetchSpan(10_000, 30_000, 300_000, false);
+        assertNotNull(secondChunk);
+        assertEquals(60_000, secondChunk.startMs);
+        assertEquals(90_000, secondChunk.endMs);
+        cache.put(constantWaveform(60_000, 90_000, 1_500, -0.7f, 0.8f), true);
+
+        assertNull(cache.missingSpan(45_000, 65_000, 300_000));
+        assertTrue(cache.isCovered(45_000, 65_000));
+        SkipWaveform jumped = cache.slice(45_000, 65_000);
+        assertNotNull(jumped);
+        assertEquals(45_000, jumped.startMs);
+        assertEquals(65_000, jumped.endMs);
+        assertEquals(0.6f, jumped.maximum[100], 0.0001f);
+        assertEquals(0.8f, jumped.maximum[jumped.maximum.length - 10], 0.0001f);
+
+        assertNull(cache.missingSpan(70_000, 90_000, 300_000));
+        assertTrue(cache.isCovered(70_000, 90_000));
+    }
+
     private static SkipWaveform constantWaveform(long startMs, long endMs, int points, float min, float max) {
         float[] minimum = new float[points];
         float[] maximum = new float[points];

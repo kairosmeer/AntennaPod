@@ -437,13 +437,21 @@ public final class SkipManager {
 
     public SkipTask extractWaveform(Uri audioUri, long startMs, long endMs, long focusMs, int pointCount,
                                     SkipWaveformCallback callback) {
+        return extractWaveform(audioUri, startMs, endMs, focusMs, pointCount,
+                SkipPriority.CURRENT_PLAYBACK, true, callback);
+    }
+
+    public SkipTask extractWaveform(Uri audioUri, long startMs, long endMs, long focusMs, int pointCount,
+                                    SkipPriority priority, boolean allowNetworkFetch,
+                                    SkipWaveformCallback callback) {
         validateWaveformRange(startMs, endMs);
         if (audioUri == null || pointCount <= 0 || pointCount > 4_096 || callback == null) {
             throw new IllegalArgumentException("Invalid waveform request");
         }
         validateAudioSource(audioUri);
-        boolean streaming = SkipStreamingSource.isStreaming(audioUri);
-        return interactiveExecutor.execute(SkipPriority.CURRENT_PLAYBACK, () -> {
+        SkipPriority effectivePriority = priority == null ? SkipPriority.CURRENT_PLAYBACK : priority;
+        boolean fetchMissing = allowNetworkFetch && SkipStreamingSource.isStreaming(audioUri);
+        return interactiveExecutor.execute(effectivePriority, () -> {
             SkipAudioDecoder.WaveformProgressListener progress = partial -> {
                 if (!Thread.currentThread().isInterrupted()) {
                     callback.onProgress(partial);
@@ -451,7 +459,7 @@ public final class SkipManager {
             };
             try {
                 SkipWaveform waveform = decodeWaveformWithFallback(
-                        audioUri, startMs, endMs, focusMs, pointCount, streaming, progress);
+                        audioUri, startMs, endMs, focusMs, pointCount, fetchMissing, progress);
                 if (!Thread.currentThread().isInterrupted()) {
                     callback.onSuccess(waveform);
                 }
@@ -465,14 +473,14 @@ public final class SkipManager {
     }
 
     private SkipWaveform decodeWaveformWithFallback(Uri audioUri, long startMs, long endMs, long focusMs,
-                                                    int pointCount, boolean streaming,
+                                                    int pointCount, boolean fetchMissing,
                                                     SkipAudioDecoder.WaveformProgressListener progress)
             throws IOException, InterruptedException {
         try {
             return SkipAudioDecoder.decodeWaveform(
-                    context, audioUri, startMs, endMs, pointCount, streaming, progress);
+                    context, audioUri, startMs, endMs, pointCount, fetchMissing, progress);
         } catch (SkipStreamingSource.UnavailableException primaryError) {
-            if (!streaming || focusMs <= startMs || focusMs >= endMs) {
+            if (!fetchMissing || focusMs <= startMs || focusMs >= endMs) {
                 throw primaryError;
             }
             int focusPoints = Math.max(1,
