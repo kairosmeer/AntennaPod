@@ -954,6 +954,7 @@ final class SkipAudioDecoder {
         private int sampleRate;
         private int channels;
         private int encoding = AudioFormat.ENCODING_PCM_16BIT;
+        private int encoderDelayFrames;
         private int remainingEncoderDelayFrames;
         private double encoderDelayUs;
         private double previousEndUs = -1;
@@ -995,7 +996,7 @@ final class SkipAudioDecoder {
                 sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                 channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                 validateFormat(sampleRate, channels);
-                int encoderDelayFrames = inputFormat.containsKey(KEY_ENCODER_DELAY)
+                encoderDelayFrames = inputFormat.containsKey(KEY_ENCODER_DELAY)
                         ? Math.max(0, inputFormat.getInteger(KEY_ENCODER_DELAY)) : 0;
                 encoderDelayUs = encoderDelayFrames * 1_000_000.0 / sampleRate;
                 inputFormat.setInteger(KEY_ENCODER_DELAY, 0);
@@ -1017,6 +1018,7 @@ final class SkipAudioDecoder {
             } catch (IOException | RuntimeException error) {
                 close();
                 if (streamingSource != null) {
+                    streamingSource.throwIfInterrupted();
                     streamingSource.throwIfUnavailable();
                     streamingSource.throwIfCacheMiss();
                 }
@@ -1058,6 +1060,10 @@ final class SkipAudioDecoder {
                 } else if (++idleIterations > MAX_IDLE_ITERATIONS) {
                     throw new IOException("Audio decoder stalled");
                 }
+            }
+            checkInterrupted();
+            if (streamingSource != null) {
+                streamingSource.throwIfInterrupted();
             }
             if (accumulator.hasSamples()) {
                 return accumulator.snapshot();
@@ -1109,6 +1115,9 @@ final class SkipAudioDecoder {
                 }
                 return true;
             } catch (IOException | RuntimeException error) {
+                if (streamingSource != null) {
+                    streamingSource.throwIfInterrupted();
+                }
                 if (canFinishPartially(error)) {
                     if (inputQueued) {
                         cacheMissPending = true;
@@ -1146,6 +1155,9 @@ final class SkipAudioDecoder {
                 int outputSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                 int outputChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                 validateFormat(outputSampleRate, outputChannels);
+                if (outputSampleRate != sampleRate) {
+                    encoderDelayUs = encoderDelayFrames * 1_000_000.0 / outputSampleRate;
+                }
                 sampleRate = outputSampleRate;
                 channels = outputChannels;
                 encoding = format.containsKey(KEY_PCM_ENCODING)
@@ -1219,24 +1231,33 @@ final class SkipAudioDecoder {
                 return;
             }
             closed = true;
+            releaseCodec();
+            releaseExtractor();
+            if (streamingSource != null) {
+                streamingSource.close();
+            }
+        }
+
+        private void releaseCodec() {
+            if (codec == null) {
+                return;
+            }
             try {
-                if (codec != null) {
-                    try {
-                        if (codecStarted) {
-                            codec.stop();
-                        }
-                    } finally {
-                        codec.release();
-                    }
+                if (codecStarted) {
+                    codec.stop();
                 }
-            } finally {
-                try {
-                    extractor.release();
-                } finally {
-                    if (streamingSource != null) {
-                        streamingSource.close();
-                    }
-                }
+            } catch (RuntimeException expected) {
+            }
+            try {
+                codec.release();
+            } catch (RuntimeException expected) {
+            }
+        }
+
+        private void releaseExtractor() {
+            try {
+                extractor.release();
+            } catch (RuntimeException expected) {
             }
         }
     }

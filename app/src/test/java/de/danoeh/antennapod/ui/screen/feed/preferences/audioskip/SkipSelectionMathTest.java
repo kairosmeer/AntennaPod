@@ -3,6 +3,7 @@ package de.danoeh.antennapod.ui.screen.feed.preferences.audioskip;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class SkipSelectionMathTest {
@@ -128,5 +129,35 @@ public class SkipSelectionMathTest {
                 10_000, 5_000, 40_000, 50_000, 60_000);
         assertTrue(expanded.startMs <= 40_000);
         assertTrue(expanded.startMs + expanded.lengthMs >= 50_000);
+    }
+
+    @Test
+    public void resolveFocusMsPrefersEarlierSelectionStartOverPlayhead() {
+        assertEquals(116_000, SkipSelectionMath.resolveFocusMs(106_000, 126_000, 116_000, 120_000));
+        assertEquals(110_000, SkipSelectionMath.resolveFocusMs(106_000, 126_000, 116_000, 110_000));
+        assertEquals(120_000, SkipSelectionMath.resolveFocusMs(106_000, 126_000, 10_000, 120_000));
+        assertEquals(116_000, SkipSelectionMath.resolveFocusMs(106_000, 126_000, 116_000, 200_000));
+        assertEquals(-1, SkipSelectionMath.resolveFocusMs(106_000, 126_000, 10_000, 200_000));
+    }
+
+    @Test
+    public void playbackStartPositionRestartsCleanlyAtEndedEvenBelowDbDuration() {
+        assertEquals(0, SkipSelectionMath.playbackStartPosition(false, true, 59_400, 10_000, 14_000, 60_000));
+        assertEquals(10_000, SkipSelectionMath.playbackStartPosition(true, true, 59_400, 10_000, 14_000, 60_000));
+        assertEquals(0, SkipSelectionMath.playbackStartPosition(false, false, 60_000, 10_000, 14_000, 60_000));
+        assertEquals(25_000, SkipSelectionMath.playbackStartPosition(false, false, 25_000, 10_000, 14_000, 60_000));
+        assertEquals(12_000, SkipSelectionMath.playbackStartPosition(true, false, 12_000, 10_000, 14_000, 60_000));
+        assertEquals(10_000, SkipSelectionMath.playbackStartPosition(true, false, 25_000, 10_000, 14_000, 60_000));
+    }
+
+    @Test
+    public void shouldAutoAdvanceWindowGuardsAgainstPannedLeftStorm() {
+        assertTrue(SkipSelectionMath.shouldAutoAdvanceWindow(117_950, 118_100, 100_000, 20_000, 300_000));
+        assertFalse(SkipSelectionMath.shouldAutoAdvanceWindow(118_100, 118_100, 100_000, 20_000, 300_000));
+        assertFalse(SkipSelectionMath.shouldAutoAdvanceWindow(118_200, 118_100, 100_000, 20_000, 300_000));
+        assertFalse(SkipSelectionMath.shouldAutoAdvanceWindow(110_000, 110_033, 100_000, 20_000, 300_000));
+        assertFalse(SkipSelectionMath.shouldAutoAdvanceWindow(110_000, 110_033, 40_000, 20_000, 300_000));
+        assertFalse(SkipSelectionMath.shouldAutoAdvanceWindow(112_000, 112_033, 90_000, 20_000, 300_000));
+        assertFalse(SkipSelectionMath.shouldAutoAdvanceWindow(298_000, 298_500, 280_000, 20_000, 300_000));
     }
 }

@@ -501,7 +501,7 @@ public final class SkipStreamingSource {
             if (cancelled) {
                 if (wasInterrupted) {
                     interrupted = true;
-                    Thread.interrupted();
+                    Thread.currentThread().interrupt();
                     return new InterruptedIOException("Audio clip capture was interrupted");
                 }
                 return unavailable("Streaming cache source is unavailable", e);
@@ -595,7 +595,7 @@ public final class SkipStreamingSource {
                 if (cancellation.isCancelled()) {
                     if (cancellation.isInterrupted()) {
                         interrupted = true;
-                        Thread.interrupted();
+                        Thread.currentThread().interrupt();
                         throw new InterruptedIOException("Audio clip capture was interrupted");
                     }
                     throw unavailable("Streaming cache source is unavailable", e);
@@ -877,16 +877,17 @@ public final class SkipStreamingSource {
         }
     }
 
-    private static final class BoundedUpstreamDataSource implements DataSource, TransferListener {
+    static final class BoundedUpstreamDataSource implements DataSource, TransferListener {
         private final DataSource delegate;
         private final long budget;
-        private long transferredBytes;
+        private long totalTransferredBytes;
+        private long pendingTransferredBytes;
         private long networkBytes;
         private boolean opening;
         private boolean openingPositionExceedsBudget;
         private boolean budgetExceeded;
 
-        private BoundedUpstreamDataSource(DataSource delegate, long budget) {
+        BoundedUpstreamDataSource(DataSource delegate, long budget) {
             this.delegate = delegate;
             this.budget = budget;
             delegate.addTransferListener(this);
@@ -914,7 +915,7 @@ public final class SkipStreamingSource {
 
         @Override
         public int read(byte[] buffer, int offset, int length) throws IOException {
-            long remaining = budget - transferredBytes;
+            long remaining = budget - totalTransferredBytes;
             if (remaining <= 0) {
                 budgetExceeded = true;
                 throw new IOException("Audio clip fetch limit exceeded");
@@ -922,7 +923,8 @@ public final class SkipStreamingSource {
             long networkBefore = networkBytes;
             int read = delegate.read(buffer, offset, (int) Math.min(length, remaining));
             if (read > 0 && networkBytes == networkBefore) {
-                transferredBytes += read;
+                totalTransferredBytes += read;
+                pendingTransferredBytes += read;
             }
             return read;
         }
@@ -957,9 +959,10 @@ public final class SkipStreamingSource {
                 return;
             }
             networkBytes += bytesTransferred;
-            transferredBytes += bytesTransferred;
+            totalTransferredBytes += bytesTransferred;
+            pendingTransferredBytes += bytesTransferred;
             if (opening && openingPositionExceedsBudget
-                    && transferredBytes > budget - HTTP_SKIP_BUFFER_SIZE) {
+                    && totalTransferredBytes > budget - HTTP_SKIP_BUFFER_SIZE) {
                 budgetExceeded = true;
                 try {
                     delegate.close();
@@ -973,12 +976,12 @@ public final class SkipStreamingSource {
         }
 
         long getTransferredBytes() {
-            return transferredBytes;
+            return totalTransferredBytes;
         }
 
         long takeTransferredBytes() {
-            long bytes = transferredBytes;
-            transferredBytes = 0;
+            long bytes = pendingTransferredBytes;
+            pendingTransferredBytes = 0;
             return bytes;
         }
 

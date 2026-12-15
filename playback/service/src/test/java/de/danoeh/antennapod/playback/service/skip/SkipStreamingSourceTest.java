@@ -991,10 +991,12 @@ public class SkipStreamingSourceTest {
                 SkipStreamingSource.openForWaveform(registration.uri, true);
         source.setDecoderPhase("sample reading");
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicBoolean interruptPreserved = new AtomicBoolean();
         Thread reader = new Thread(() -> {
             try {
                 source.readAt(0, new byte[64], 0, 64);
             } catch (Throwable error) {
+                interruptPreserved.set(Thread.currentThread().isInterrupted());
                 failure.set(error);
             }
         });
@@ -1006,8 +1008,46 @@ public class SkipStreamingSourceTest {
             assertFalse(reader.isAlive());
             assertTrue(upstream.closed.get());
             assertTrue(failure.get() instanceof InterruptedIOException);
+            assertTrue(interruptPreserved.get());
         } finally {
             source.close();
+        }
+    }
+
+    @Test
+    public void boundedUpstreamTracksCumulativeBudgetAcrossTakeTransferredBytes() throws Exception {
+        byte[] data = new byte[12_000];
+        SkipStreamingSource.BoundedUpstreamDataSource bounded =
+                new SkipStreamingSource.BoundedUpstreamDataSource(new ByteArrayDataSource(data), 10_000);
+        try {
+            bounded.open(new DataSpec.Builder()
+                    .setUri(Uri.parse("https://example.com/budget.mp3"))
+                    .setPosition(0)
+                    .setLength(data.length)
+                    .build());
+            byte[] chunk = new byte[4_000];
+            assertEquals(4_000, bounded.read(chunk, 0, chunk.length));
+            assertEquals(4_000, bounded.takeTransferredBytes());
+            assertEquals(4_000, bounded.getTransferredBytes());
+            assertEquals(0, bounded.takeTransferredBytes());
+
+            assertEquals(4_000, bounded.read(chunk, 0, chunk.length));
+            assertEquals(4_000, bounded.takeTransferredBytes());
+            assertEquals(8_000, bounded.getTransferredBytes());
+
+            assertEquals(2_000, bounded.read(chunk, 0, chunk.length));
+            assertEquals(2_000, bounded.takeTransferredBytes());
+            assertEquals(10_000, bounded.getTransferredBytes());
+
+            try {
+                bounded.read(chunk, 0, 1);
+                fail("Expected cumulative fetch budget limit");
+            } catch (IOException expected) {
+                assertEquals("Audio clip fetch limit exceeded", expected.getMessage());
+                assertTrue(bounded.isBudgetExceeded());
+            }
+        } finally {
+            bounded.close();
         }
     }
 

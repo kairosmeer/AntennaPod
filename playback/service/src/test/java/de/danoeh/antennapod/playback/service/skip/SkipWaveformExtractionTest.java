@@ -12,6 +12,7 @@ import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -215,6 +216,75 @@ public class SkipWaveformExtractionTest {
         assertTrue(WaveformDecoderShadow.sampleFetchMissing);
     }
 
+    @Test
+    public void interruptedIoExceptionSuppressesWaveformAndSampleErrorCallbacks() throws Exception {
+        WaveformDecoderShadow.throwInterruptedIo = true;
+        AtomicBoolean waveformError = new AtomicBoolean();
+        AtomicBoolean sampleError = new AtomicBoolean();
+
+        SkipTask waveformTask = manager.extractWaveform(Uri.parse("skip-cache://interrupted-io"),
+                0, 20_000, 10_000, 100, new SkipWaveformCallback() {
+                    @Override
+                    public void onSuccess(SkipWaveform waveform) {
+                        waveformError.set(true);
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        waveformError.set(true);
+                    }
+                });
+        SkipTask sampleTask = manager.extractSample("feed", "episode",
+                Uri.parse("skip-cache://interrupted-io-sample"),
+                SkipMarker.START, 10_000, 12_000, 0, 10_000, new SkipSampleCallback() {
+                    @Override
+                    public void onSuccess(SkipSample sample) {
+                        sampleError.set(true);
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        sampleError.set(true);
+                    }
+                });
+
+        long deadline = System.currentTimeMillis() + 5_000;
+        while ((!waveformTask.isDone() || !sampleTask.isDone()) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+        assertTrue(waveformTask.isDone());
+        assertTrue(sampleTask.isDone());
+        assertFalse(waveformError.get());
+        assertFalse(sampleError.get());
+    }
+
+    @Test
+    public void interruptedIoExceptionDuringFallbackSuppressesWaveformErrorCallback() throws Exception {
+        WaveformDecoderShadow.failPrimaryRange = true;
+        WaveformDecoderShadow.throwFallbackInterruptedIo = true;
+        AtomicBoolean callbackCalled = new AtomicBoolean();
+
+        SkipTask waveformTask = manager.extractWaveform(Uri.parse("skip-cache://fallback-interrupted-io"),
+                0, 20_000, 10_000, 100, new SkipWaveformCallback() {
+                    @Override
+                    public void onSuccess(SkipWaveform waveform) {
+                        callbackCalled.set(true);
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        callbackCalled.set(true);
+                    }
+                });
+
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (!waveformTask.isDone() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+        assertTrue(waveformTask.isDone());
+        assertFalse(callbackCalled.get());
+    }
+
     private static SkipWaveformCallback noopCallback() {
         return new SkipWaveformCallback() {
             @Override
@@ -232,6 +302,8 @@ public class SkipWaveformExtractionTest {
         static volatile boolean emitProgress;
         static volatile boolean failPrimaryRange;
         static volatile boolean failFallback;
+        static volatile boolean throwInterruptedIo;
+        static volatile boolean throwFallbackInterruptedIo;
         static volatile boolean lastFetchMissing;
         static volatile boolean sampleFetchMissing;
         static volatile CountDownLatch blockStarted;
@@ -242,6 +314,8 @@ public class SkipWaveformExtractionTest {
             emitProgress = false;
             failPrimaryRange = false;
             failFallback = false;
+            throwInterruptedIo = false;
+            throwFallbackInterruptedIo = false;
             lastFetchMissing = false;
             sampleFetchMissing = false;
             blockStarted = null;
@@ -256,6 +330,9 @@ public class SkipWaveformExtractionTest {
                 throws IOException, InterruptedException {
             lastFetchMissing = fetchMissing;
             waveformCalls.add(startMs + ".." + endMs + ":" + fetchMissing);
+            if (throwInterruptedIo) {
+                throw new InterruptedIOException("cancelled");
+            }
             if (blockStarted != null && releaseBlock != null) {
                 blockStarted.countDown();
                 releaseBlock.await(5, TimeUnit.SECONDS);
@@ -265,6 +342,9 @@ public class SkipWaveformExtractionTest {
             }
             if (fetchMissing && failPrimaryRange) {
                 throw new SkipStreamingSource.UnavailableException("Range unsupported");
+            }
+            if (!fetchMissing && throwFallbackInterruptedIo) {
+                throw new InterruptedIOException("fallback cancelled");
             }
             if (!fetchMissing && failFallback) {
                 throw new SkipStreamingSource.CacheMissException("Not cached");
@@ -280,8 +360,12 @@ public class SkipWaveformExtractionTest {
 
         @Implementation
         protected static SkipAudioDecoder.DecodedAudio decode(Context context, Uri uri, long startMs,
-                                                              long endMs, boolean fetchMissing) {
+                                                              long endMs, boolean fetchMissing)
+                throws IOException {
             sampleFetchMissing = fetchMissing;
+            if (throwInterruptedIo) {
+                throw new InterruptedIOException("cancelled");
+            }
             int count = (int) ((endMs - startMs) * SkipFingerprint.SAMPLE_RATE / 1_000);
             float[] samples = new float[count];
             Random random = new Random(42);

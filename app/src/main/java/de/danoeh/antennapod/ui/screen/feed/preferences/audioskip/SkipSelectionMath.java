@@ -129,6 +129,46 @@ final class SkipSelectionMath {
         return new WindowRange(newStart, newLength);
     }
 
+    static long resolveFocusMs(long windowStart, long windowEnd, long selectionStart, long cursorMs) {
+        boolean selectionInside = selectionStart > windowStart && selectionStart < windowEnd;
+        boolean cursorInside = cursorMs > windowStart && cursorMs < windowEnd;
+        if (selectionInside && cursorInside) {
+            return Math.min(selectionStart, cursorMs);
+        }
+        if (selectionInside) {
+            return selectionStart;
+        }
+        if (cursorInside) {
+            return cursorMs;
+        }
+        return -1;
+    }
+
+    static long playbackStartPosition(boolean loop, boolean playerEnded, long cursorMs,
+                                      long selectionStart, long selectionEnd, long episodeDurationMs) {
+        if (loop && (playerEnded || cursorMs < selectionStart || cursorMs >= selectionEnd)) {
+            return selectionStart;
+        }
+        if (playerEnded || cursorMs >= episodeDurationMs) {
+            return loop ? selectionStart : 0;
+        }
+        return Math.max(0, cursorMs);
+    }
+
+    static boolean shouldAutoAdvanceWindow(long previousCursorMs, long currentCursorMs,
+                                           long windowStart, long windowLength, long episodeDurationMs) {
+        long windowEnd = windowStart + windowLength;
+        if (windowLength <= 0 || windowEnd >= episodeDurationMs || currentCursorMs <= previousCursorMs) {
+            return false;
+        }
+        if (previousCursorMs < windowStart || previousCursorMs > windowEnd) {
+            return false;
+        }
+        long trailingThreshold = windowEnd - windowLength / 10;
+        long maxGrace = windowEnd + Math.max(1_000, windowLength / 4);
+        return currentCursorMs > trailingThreshold && currentCursorMs <= maxGrace;
+    }
+
     static long rulerStepMs(long windowLengthMs) {
         if (windowLengthMs <= 4_000) {
             return 500;

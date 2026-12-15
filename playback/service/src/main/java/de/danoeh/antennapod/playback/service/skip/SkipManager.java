@@ -7,6 +7,7 @@ import de.danoeh.antennapod.playback.service.BuildConfig;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -416,7 +417,8 @@ public final class SkipManager {
                             endMs - startMs, markerOffsetMs, sourcePositionMs, fingerprint));
                 }
             } catch (Exception error) {
-                if (!Thread.currentThread().isInterrupted() && !(error instanceof InterruptedException)) {
+                if (!Thread.currentThread().isInterrupted() && !(error instanceof InterruptedException)
+                        && !(error instanceof InterruptedIOException)) {
                     callback.onError(error);
                 }
             }
@@ -454,7 +456,8 @@ public final class SkipManager {
                     callback.onSuccess(waveform);
                 }
             } catch (Exception error) {
-                if (!Thread.currentThread().isInterrupted() && !(error instanceof InterruptedException)) {
+                if (!Thread.currentThread().isInterrupted() && !(error instanceof InterruptedException)
+                        && !(error instanceof InterruptedIOException)) {
                     callback.onError(error);
                 }
             }
@@ -477,6 +480,8 @@ public final class SkipManager {
             try {
                 return SkipAudioDecoder.decodeWaveform(
                         context, audioUri, focusMs, endMs, focusPoints, false, progress);
+            } catch (InterruptedIOException interrupted) {
+                throw interrupted;
             } catch (IOException fallbackError) {
                 throw primaryError;
             }

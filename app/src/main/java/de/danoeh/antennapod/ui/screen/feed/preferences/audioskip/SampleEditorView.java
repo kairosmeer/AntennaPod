@@ -170,7 +170,7 @@ public final class SampleEditorView extends LinearLayout {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (fromUser && commitPendingInput()) {
-                    scrubEpisodePosition(progress, true);
+                    scrubEpisodePosition(progress, scrubberDragging);
                 }
             }
 
@@ -183,6 +183,9 @@ public final class SampleEditorView extends LinearLayout {
             public void onStopTrackingTouch(SeekBar seekBar) {
                 scrubberDragging = false;
                 if (episode != null) {
+                    if (mediaPlayer != null && playerPrepared) {
+                        mediaPlayer.seekTo(playbackCursor);
+                    }
                     loadWaveformNow();
                 }
             }
@@ -496,19 +499,17 @@ public final class SampleEditorView extends LinearLayout {
     }
 
     private long resolveFocusMs(long start, long end) {
-        if (playbackCursor > start && playbackCursor < end) {
-            return playbackCursor;
-        }
-        if (selectionStart > start && selectionStart < end) {
-            return selectionStart;
-        }
-        return -1;
+        return SkipSelectionMath.resolveFocusMs(start, end, selectionStart, playbackCursor);
     }
 
     private void setWaveformLoading(boolean loading) {
         waveformLoading = loading;
-        waveformProgress.setVisibility(loading ? VISIBLE : INVISIBLE);
+        updateProgressVisibility();
         waveformView.invalidate();
+    }
+
+    private void updateProgressVisibility() {
+        waveformProgress.setVisibility(waveformLoading || sampleTask != null ? VISIBLE : INVISIBLE);
     }
 
     private boolean isPreferredEpisode(EpisodeInfo value) {
@@ -604,6 +605,7 @@ public final class SampleEditorView extends LinearLayout {
         if (sampleTask != null) {
             sampleTask.cancel();
             sampleTask = null;
+            updateProgressVisibility();
             updateStreamControls();
         }
     }
@@ -623,7 +625,6 @@ public final class SampleEditorView extends LinearLayout {
             return;
         }
         cancelSampleExtraction();
-        setWaveformLoading(true);
         setStatus("", false);
         final int requestGeneration = sampleGeneration;
         sampleTask = manager.extractSample(String.valueOf(feedId), String.valueOf(episode.id), episode.uri,
@@ -634,7 +635,7 @@ public final class SampleEditorView extends LinearLayout {
                         post(() -> {
                             if (!destroyed && requestGeneration == sampleGeneration) {
                                 sampleTask = null;
-                                setWaveformLoading(false);
+                                updateProgressVisibility();
                                 updateStreamControls();
                                 onSaved.accept(new SkipSampleResult(sample, replaceIndex));
                             }
@@ -646,7 +647,7 @@ public final class SampleEditorView extends LinearLayout {
                         post(() -> {
                             if (!destroyed && requestGeneration == sampleGeneration) {
                                 sampleTask = null;
-                                setWaveformLoading(false);
+                                updateProgressVisibility();
                                 updateStreamControls();
                                 if (error instanceof SkipStreamingSource.UnavailableException) {
                                     setStatus(R.string.audio_skip_stream_sample_download_required, true);
@@ -657,6 +658,7 @@ public final class SampleEditorView extends LinearLayout {
                         });
                     }
                 });
+        updateProgressVisibility();
         updateStreamControls();
     }
 
@@ -710,8 +712,7 @@ public final class SampleEditorView extends LinearLayout {
                             player.play();
                             scheduleCursorUpdate();
                         } else {
-                            playbackCursor = episodeDuration;
-                            pausePreview();
+                            pausePreview(true);
                         }
                     } else if (playbackState == Player.STATE_READY && !playerPrepared) {
                         if (destroyed) {
@@ -747,23 +748,33 @@ public final class SampleEditorView extends LinearLayout {
     }
 
     private long playbackStartPosition() {
-        if (loop.isChecked() && (playbackCursor < selectionStart || playbackCursor >= selectionEnd)) {
-            return selectionStart;
-        }
-        if (playbackCursor >= episodeDuration) {
-            return loop.isChecked() ? selectionStart : 0;
-        }
-        return playbackCursor;
+        boolean ended = mediaPlayer != null && mediaPlayer.getPlaybackState() == Player.STATE_ENDED;
+        return SkipSelectionMath.playbackStartPosition(loop.isChecked(), ended, playbackCursor,
+                selectionStart, selectionEnd, episodeDuration);
     }
 
     private void pausePreview() {
+        pausePreview(false);
+    }
+
+    private void pausePreview(boolean ended) {
         previewHandler.removeCallbacksAndMessages(null);
         playbackRequested = false;
+        if (ended) {
+            playbackCursor = episodeDuration;
+        } else if (mediaPlayer != null && playerPrepared) {
+            playbackCursor = Math.max(0, Math.min(episodeDuration, mediaPlayer.getCurrentPosition()));
+        }
         if (mediaPlayer != null) {
-            if (playerPrepared) {
-                playbackCursor = Math.max(0, Math.min(episodeDuration, mediaPlayer.getCurrentPosition()));
+            if (episode != null && SkipStreamingSource.isStreaming(episode.uri)) {
+                Player player = mediaPlayer;
+                mediaPlayer = null;
+                playerPrepared = false;
+                player.pause();
+                player.release();
+            } else {
+                mediaPlayer.pause();
             }
-            mediaPlayer.pause();
         }
         updatePlayButtonState();
         updateCursorDisplay();
@@ -799,20 +810,23 @@ public final class SampleEditorView extends LinearLayout {
             if (mediaPlayer == null || !playerPrepared || !playbackRequested || destroyed) {
                 return;
             }
-            playbackCursor = Math.max(0, Math.min(episodeDuration, mediaPlayer.getCurrentPosition()));
-            if (loop.isChecked() && playbackCursor >= selectionEnd) {
-                playbackCursor = selectionStart;
-                mediaPlayer.seekTo(selectionStart);
-                mediaPlayer.play();
-            } else if (!loop.isChecked() && !scrubberDragging && !waveformView.isInteracting()
-                    && playbackCursor > windowStart + windowLength - windowLength / 10
-                    && windowStart + windowLength < episodeDuration) {
-                windowStart = SkipSelectionMath.panWindow(
-                        windowStart, windowLength, windowLength * 3 / 4, episodeDuration);
-                waveformView.setRange(windowStart, windowStart + windowLength, selectionStart, selectionEnd);
-                loadWaveformNow();
+            if (!scrubberDragging) {
+                long previousCursor = playbackCursor;
+                playbackCursor = Math.max(0, Math.min(episodeDuration, mediaPlayer.getCurrentPosition()));
+                if (loop.isChecked() && playbackCursor >= selectionEnd) {
+                    playbackCursor = selectionStart;
+                    mediaPlayer.seekTo(selectionStart);
+                    mediaPlayer.play();
+                } else if (!loop.isChecked() && !waveformView.isInteracting()
+                        && SkipSelectionMath.shouldAutoAdvanceWindow(
+                        previousCursor, playbackCursor, windowStart, windowLength, episodeDuration)) {
+                    windowStart = SkipSelectionMath.panWindow(
+                            windowStart, windowLength, windowLength * 3 / 4, episodeDuration);
+                    waveformView.setRange(windowStart, windowStart + windowLength, selectionStart, selectionEnd);
+                    loadWaveformNow();
+                }
+                updateCursorDisplay();
             }
-            updateCursorDisplay();
             scheduleCursorUpdate();
         }, CURSOR_POLL_MS);
     }
@@ -900,7 +914,7 @@ public final class SampleEditorView extends LinearLayout {
 
     private void scrubEpisodePosition(long position, boolean debounced) {
         playbackCursor = Math.max(0, Math.min(episodeDuration, position));
-        if (mediaPlayer != null && playerPrepared) {
+        if (!debounced && mediaPlayer != null && playerPrepared) {
             mediaPlayer.seekTo(playbackCursor);
         }
         long centered = SkipSelectionMath.centerWindowOn(playbackCursor, windowLength, episodeDuration);
