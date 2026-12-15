@@ -41,23 +41,40 @@ public class SkipRuleTest {
     }
 
     @Test
-    public void requiresAtLeastEightAudibleFingerprintFrames() {
+    public void requiresAtLeastFiveAudibleFingerprintFrames() {
         int[] hashes = new int[61];
-        Arrays.fill(hashes, 0, 7, 0x456789ab);
+        Arrays.fill(hashes, 0, 4, 0x456789ab);
         SkipSample sample = new SkipSample("sample", SkipMarker.START, 2_000, 0,
                 new AudioFingerprint(8_000, 64, 32, hashes));
         SkipRule rule = new SkipRule("id", "Intro", true, SkipRule.Type.FIXED, 0, 0,
                 SkipRule.MissingEndBehavior.UNTOUCHED, 0, 5_000, 0, 0, Collections.singletonList(sample));
         try {
             rule.validate();
-            fail("Seven audible frames passed validation");
+            fail("Four audible frames passed validation");
         } catch (IllegalArgumentException error) {
             assertTrue(error.getMessage().contains("too little audible audio"));
         }
-        hashes[7] = 0x456789ab;
+        hashes[4] = 0x456789ab;
         SkipSample usable = new SkipSample("sample", SkipMarker.START, 2_000, 0,
                 new AudioFingerprint(8_000, 64, 32, hashes));
         rule.withSamples(Collections.singletonList(usable)).validate();
+    }
+
+    @Test
+    public void acceptsTwoHundredFiftyMillisecondSampleAndRejectsShorter() {
+        int[] hashes = new int[6];
+        Arrays.fill(hashes, 0x456789ab);
+        AudioFingerprint fingerprint = new AudioFingerprint(8_000, 64, 32, hashes);
+        try {
+            new SkipSample("too-short", SkipMarker.START, 249, 0, fingerprint);
+            fail("Sample shorter than 250ms passed validation");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("Invalid skip sample"));
+        }
+        SkipSample sample = new SkipSample("jingle", SkipMarker.START, 250, 0, fingerprint);
+        SkipRule rule = new SkipRule("id", "Jingle", true, SkipRule.Type.FIXED, 0, 0,
+                SkipRule.MissingEndBehavior.UNTOUCHED, 0, 5_000, 0, 0, Collections.singletonList(sample));
+        rule.validate();
     }
 
     @Test

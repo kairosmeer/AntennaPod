@@ -1208,7 +1208,7 @@
     <string name="audio_skip_sample_weak">This sample is too quiet or unclear. Choose a stronger clip.</string>
     <string name="audio_skip_validation_name">Enter a rule name.</string>
     <string name="audio_skip_validation_samples">Add the required start and end samples before saving.</string>
-    <string name="audio_skip_validation_duration">Enter a valid duration between 00:00.500 and 00:30.000.</string>
+    <string name="audio_skip_validation_duration">Enter a valid duration between 00:00.250 and 00:30.000.</string>
     <string name="audio_skip_validation_range">The minimum duration must not exceed the maximum duration.</string>
     <string name="audio_skip_validation_fixed">Enter a fixed duration greater than zero.</string>
     <string name="audio_skip_validation_fallback">Enter a fallback duration greater than zero.</string>

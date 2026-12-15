@@ -562,25 +562,65 @@ public class SkipStreamingSourceTest {
         try (SkipStreamingSource.CachedMediaDataSource source = SkipStreamingSource.open(registration.uri, true)) {
             byte[] result = new byte[1];
             assertEquals(1, source.readAt(0, result, 0, 1));
-            assertEquals(64 * 1024, cache.getCachedLength(registration.cacheKey, 0, upstream.length));
             assertEquals(1, source.readAt(1, result, 0, 1));
-            assertEquals(1, source.readAt(64 * 1024 - 1, result, 0, 1));
+            assertEquals(1, source.readAt(2, result, 0, 1));
             assertEquals(1, sources.get());
         }
+        assertEquals(3, cache.getCachedLength(registration.cacheKey, 0, upstream.length));
+        try (SkipStreamingSource.CachedMediaDataSource cached = SkipStreamingSource.open(registration.uri)) {
+            assertEquals(3, cached.readAt(0, new byte[3], 0, 3));
+        }
+        assertEquals(1, sources.get());
     }
 
     @Test
     public void fetchAheadStopsAtNextCachedSpan() throws Exception {
         byte[] upstream = new byte[128 * 1024];
+        List<Long> requestedLengths = Collections.synchronizedList(new ArrayList<>());
         SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
-                Uri.parse("https://example.com/audio.mp3"), () -> new ByteArrayDataSource(upstream));
+                Uri.parse("https://example.com/audio.mp3"), () -> new RecordingLengthDataSource(upstream,
+                        requestedLengths));
         cache.applyContentMetadataMutations(registration.cacheKey,
                 ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), upstream.length));
         writeCache(registration.cacheKey, 1024, new byte[1024]);
 
         try (SkipStreamingSource.CachedMediaDataSource source = SkipStreamingSource.open(registration.uri, true)) {
-            assertEquals(1, source.readAt(0, new byte[1], 0, 1));
+            assertEquals(1024, source.readAt(0, new byte[1024], 0, 1024));
             assertEquals(2048, cache.getCachedLength(registration.cacheKey, 0, upstream.length));
+        }
+        assertEquals(1, requestedLengths.size());
+        assertEquals(1024L, requestedLengths.get(0).longValue());
+    }
+
+    @Test
+    public void analysisOpenStreamsSequentiallyWithinAnalysisBudget() throws Exception {
+        int size = (int) SkipStreamingSource.ANALYSIS_FETCH_BYTES + 1024;
+        byte[] upstream = new byte[size];
+        AtomicInteger sources = new AtomicInteger();
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/analysis.mp3"), () -> {
+                    sources.incrementAndGet();
+                    return new ByteArrayDataSource(upstream);
+                });
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), upstream.length));
+
+        try (SkipStreamingSource.CachedMediaDataSource source =
+                     SkipStreamingSource.openForAnalysis(registration.uri)) {
+            source.setDecoderPhase("sample reading");
+            byte[] chunk = new byte[16 * 1024];
+            for (int pos = 0; pos < 256 * 1024; pos += chunk.length) {
+                assertEquals(chunk.length, source.readAt(pos, chunk, 0, chunk.length));
+            }
+            assertEquals(1, sources.get());
+            byte[] remaining = new byte[(int) SkipStreamingSource.ANALYSIS_FETCH_BYTES - 256 * 1024];
+            assertEquals(remaining.length, source.readAt(256 * 1024, remaining, 0, remaining.length));
+            try {
+                source.readAt(SkipStreamingSource.ANALYSIS_FETCH_BYTES, new byte[1], 0, 1);
+                fail("Expected analysis fetch budget failure");
+            } catch (SkipStreamingSource.UnavailableException expected) {
+                assertEquals("Audio clip fetch limit exceeded", expected.getMessage());
+            }
         }
     }
 

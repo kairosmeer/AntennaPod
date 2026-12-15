@@ -41,7 +41,8 @@ final class SkipAudioDecoder {
         if (context == null || uri == null) {
             throw new IllegalArgumentException("Context and URI are required");
         }
-        return new Session(startMs -> new CodecDecoder(context, uri, fetchMissing, analysisFetch, false, startMs));
+        return new Session(startMs -> new CodecDecoder(context, uri, fetchMissing, analysisFetch, false,
+                startMs, MAX_HISTORY_MS));
     }
 
     static DecodedAudio decode(Context context, Uri uri, long startMs, long endMs)
@@ -67,8 +68,9 @@ final class SkipAudioDecoder {
             throw new IllegalArgumentException("Context and URI are required");
         }
         validateRange(startMs, endMs);
+        long historyMs = oneShotHistoryMs(startMs, endMs);
         try (Session session = new Session(windowStartMs ->
-                new CodecDecoder(context, uri, fetchMissing, false, true, windowStartMs))) {
+                new CodecDecoder(context, uri, fetchMissing, false, true, windowStartMs, historyMs))) {
             return session.decode(startMs, endMs);
         }
     }
@@ -94,9 +96,19 @@ final class SkipAudioDecoder {
     private static DecodedAudio decode(Context context, Uri uri, long startMs, long endMs,
                                        boolean fetchMissing, boolean analysisFetch)
             throws IOException, InterruptedException {
-        try (Session session = openSession(context, uri, fetchMissing, analysisFetch)) {
+        if (context == null || uri == null) {
+            throw new IllegalArgumentException("Context and URI are required");
+        }
+        validateRange(startMs, endMs);
+        long historyMs = oneShotHistoryMs(startMs, endMs);
+        try (Session session = new Session(windowStartMs ->
+                new CodecDecoder(context, uri, fetchMissing, analysisFetch, false, windowStartMs, historyMs))) {
             return session.decode(startMs, endMs);
         }
+    }
+
+    private static long oneShotHistoryMs(long startMs, long endMs) {
+        return Math.min(MAX_HISTORY_MS, Math.max(2_000, endMs - startMs + 1_000));
     }
 
     private static void validateRange(long startMs, long endMs) {
@@ -221,13 +233,16 @@ final class SkipAudioDecoder {
         private double encoderDelayUs;
         private TrailingPaddingBuffer trailingPadding;
         private double previousEndUs = -1;
+        private final MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
+        private float[] monoScratch;
         private int loggedInputBuffers;
         private int outputBuffers;
         private int idleIterations;
         private boolean closed;
 
         CodecDecoder(Context context, Uri uri, boolean fetchMissing, boolean analysisFetch,
-                     boolean preserveSourceAudio, long startMs) throws IOException, InterruptedException {
+                     boolean preserveSourceAudio, long startMs, long historyMs)
+                throws IOException, InterruptedException {
             this.uri = uri;
             this.fetchMissing = fetchMissing;
             this.preserveSourceAudio = preserveSourceAudio;
@@ -263,14 +278,14 @@ final class SkipAudioDecoder {
                 inputFormat.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0);
                 inputFormat.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0);
                 history = new PcmHistory(preserveSourceAudio ? sampleRate : SkipFingerprint.SAMPLE_RATE,
-                        preserveSourceAudio ? channels : 1);
+                        preserveSourceAudio ? channels : 1, historyMs);
                 codec = MediaCodec.createDecoderByType(mime);
                 String codecName = codec.getName();
                 codec.configure(inputFormat, null, null, 0);
                 codec.start();
                 codecStarted = true;
                 long seekStartMs = streamingSource != null && !fetchMissing
-                        ? startMs : Math.max(0, startMs - 250);
+                        ? startMs : Math.max(0, startMs - 500);
                 extractor.seekTo(seekStartMs * 1_000, MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC);
                 checkStreamingSource();
                 debug("start codec=" + codecName + " requestMs=" + startMs + " seekMs=" + seekStartMs
@@ -330,7 +345,7 @@ final class SkipAudioDecoder {
             while (!outputEnded && !history.reached(endMs)) {
                 checkInterrupted();
                 boolean queuedInput = queueInput(endMs);
-                boolean producedOutput = drainOutput();
+                boolean producedOutput = drainOutputs(endMs, queuedInput);
                 if (producedOutput || queuedInput) {
                     idleIterations = 0;
                 } else if (++idleIterations > MAX_IDLE_ITERATIONS) {
@@ -422,9 +437,19 @@ final class SkipAudioDecoder {
             }
         }
 
-        private boolean drainOutput() throws IOException, InterruptedException {
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            int outputIndex = codec.dequeueOutputBuffer(info, CODEC_TIMEOUT_US);
+        private boolean drainOutputs(long endMs, boolean queuedInput) throws IOException, InterruptedException {
+            boolean produced = false;
+            while (!outputEnded && !history.reached(endMs) && drainOutput(0)) {
+                produced = true;
+            }
+            if (!produced && !queuedInput && !outputEnded && !history.reached(endMs)) {
+                produced = drainOutput(CODEC_TIMEOUT_US);
+            }
+            return produced;
+        }
+
+        private boolean drainOutput(long timeoutUs) throws IOException, InterruptedException {
+            int outputIndex = codec.dequeueOutputBuffer(bufferInfo, timeoutUs);
             if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 MediaFormat format = codec.getOutputFormat();
                 int outputSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
@@ -436,6 +461,9 @@ final class SkipAudioDecoder {
                 }
                 if (preserveSourceAudio) {
                     history.setFormat(outputSampleRate, outputChannels);
+                }
+                if (outputSampleRate != sampleRate) {
+                    encoderDelayUs = encoderDelayFrames * 1_000_000.0 / outputSampleRate;
                 }
                 sampleRate = outputSampleRate;
                 channels = outputChannels;
@@ -454,62 +482,68 @@ final class SkipAudioDecoder {
             }
             try {
                 ByteBuffer buffer = codec.getOutputBuffer(outputIndex);
-                if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                if (bufferInfo.size > 0 && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                     if (buffer == null) {
                         throw new IOException("Decoder output buffer unavailable");
                     }
                     int frameBytes = bytesPerSample(encoding) * channels;
-                    if (info.size % frameBytes != 0) {
+                    if (bufferInfo.size % frameBytes != 0) {
                         throw new IOException("Invalid decoder PCM output");
                     }
-                    buffer.limit(info.offset + info.size);
-                    buffer.position(info.offset);
+                    buffer.limit(bufferInfo.offset + bufferInfo.size);
+                    buffer.position(bufferInfo.offset);
                     buffer.order(ByteOrder.LITTLE_ENDIAN);
-                    int frames = info.size / frameBytes;
+                    int frames = bufferInfo.size / frameBytes;
                     double frameUs = 1_000_000.0 / sampleRate;
                     int skippedFrames = Math.min(frames, remainingEncoderDelayFrames);
-                    buffer.position(info.offset + skippedFrames * frameBytes);
+                    buffer.position(bufferInfo.offset + skippedFrames * frameBytes);
                     remainingEncoderDelayFrames -= skippedFrames;
                     double mappedTimeUs = outputTimeUs(
-                            info.presentationTimeUs, skippedFrames, sampleRate, encoderDelayUs);
+                            bufferInfo.presentationTimeUs, skippedFrames, sampleRate, encoderDelayUs);
                     double deltaUs = previousEndUs < 0 ? Double.NaN : mappedTimeUs - previousEndUs;
                     int outputSequence = outputBuffers++;
                     if (BuildConfig.DEBUG && (outputSequence < DIAGNOSTIC_BUFFER_COUNT
                             || previousEndUs >= 0 && Math.abs(deltaUs) > 2_000)) {
-                        Log.d(TAG, "output sequence=" + outputSequence + " rawPtsUs=" + info.presentationTimeUs
-                                + " mappedPtsUs=" + mappedTimeUs + " frames=" + frames
-                                + " skippedFrames=" + skippedFrames + " previousEndUs=" + previousEndUs
-                                + " deltaUs=" + deltaUs + " size=" + info.size + " flags=" + info.flags);
+                        Log.d(TAG, "output sequence=" + outputSequence + " rawPtsUs="
+                                + bufferInfo.presentationTimeUs + " mappedPtsUs=" + mappedTimeUs
+                                + " frames=" + frames + " skippedFrames=" + skippedFrames
+                                + " previousEndUs=" + previousEndUs + " deltaUs=" + deltaUs
+                                + " size=" + bufferInfo.size + " flags=" + bufferInfo.flags);
                     }
                     double timeUs = alignTimestamp(previousEndUs, mappedTimeUs);
-                    float[] frameSamples = new float[preserveSourceAudio ? channels : 1];
                     if (trailingPadding == null) {
                         trailingPadding = new TrailingPaddingBuffer(
                                 history, encoderPaddingFrames, sampleRate);
                     }
-                    for (int frame = skippedFrames; frame < frames; frame++) {
-                        if ((frame & 1023) == 0) {
-                            checkInterrupted();
-                        }
-                        float sum = 0;
-                        for (int channel = 0; channel < channels; channel++) {
-                            float sample = readSample(buffer, encoding);
-                            if (preserveSourceAudio) {
-                                frameSamples[channel] = sample;
+                    int usableFrames = frames - skippedFrames;
+                    if (usableFrames > 0) {
+                        if (!preserveSourceAudio && encoding == AudioFormat.ENCODING_PCM_16BIT
+                                && (channels == 1 || channels == 2)) {
+                            appendPcm16MonoBatch(buffer, usableFrames, timeUs, frameUs);
+                        } else {
+                            float[] frameSamples = new float[preserveSourceAudio ? channels : 1];
+                            for (int frame = 0; frame < usableFrames; frame++) {
+                                if ((frame & 1023) == 0) {
+                                    checkInterrupted();
+                                }
+                                float sum = 0;
+                                for (int channel = 0; channel < channels; channel++) {
+                                    float sample = readSample(buffer, encoding);
+                                    if (preserveSourceAudio) {
+                                        frameSamples[channel] = sample;
+                                    }
+                                    sum += sample;
+                                }
+                                if (!preserveSourceAudio) {
+                                    frameSamples[0] = sum / channels;
+                                }
+                                trailingPadding.append(frameSamples, timeUs + frame * frameUs, frameUs);
                             }
-                            sum += sample;
                         }
-                        if (!preserveSourceAudio) {
-                            frameSamples[0] = sum / channels;
-                        }
-                        trailingPadding.append(frameSamples,
-                                timeUs + (frame - skippedFrames) * frameUs, frameUs);
-                    }
-                    if (frames > skippedFrames) {
-                        previousEndUs = timeUs + (frames - skippedFrames) * frameUs;
+                        previousEndUs = timeUs + usableFrames * frameUs;
                     }
                 }
-                outputEnded = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                outputEnded = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 if (outputEnded && trailingPadding != null) {
                     trailingPadding.finish(sourceEnded);
                 }
@@ -517,6 +551,29 @@ final class SkipAudioDecoder {
             } finally {
                 codec.releaseOutputBuffer(outputIndex, false);
             }
+        }
+
+        private void appendPcm16MonoBatch(ByteBuffer buffer, int usableFrames, double timeUs, double frameUs)
+                throws IOException, InterruptedException {
+            if (monoScratch == null || monoScratch.length < usableFrames) {
+                monoScratch = new float[usableFrames];
+            }
+            if (channels == 1) {
+                for (int frame = 0; frame < usableFrames; frame++) {
+                    if ((frame & 1023) == 0) {
+                        checkInterrupted();
+                    }
+                    monoScratch[frame] = buffer.getShort() / 32_768f;
+                }
+            } else {
+                for (int frame = 0; frame < usableFrames; frame++) {
+                    if ((frame & 1023) == 0) {
+                        checkInterrupted();
+                    }
+                    monoScratch[frame] = (buffer.getShort() + buffer.getShort()) / 65_536f;
+                }
+            }
+            trailingPadding.appendMonoBatch(monoScratch, usableFrames, timeUs, frameUs);
         }
 
         private long startTimeUs() {
@@ -694,6 +751,7 @@ final class SkipAudioDecoder {
     }
 
     static final class PcmHistory {
+        private final long maxHistoryMs;
         private int sampleRate;
         private int channels;
         private float[] values;
@@ -707,6 +765,11 @@ final class SkipAudioDecoder {
         private double previousInputEndUs = -1;
 
         PcmHistory(int sampleRate, int channels) {
+            this(sampleRate, channels, MAX_HISTORY_MS);
+        }
+
+        PcmHistory(int sampleRate, int channels, long maxHistoryMs) {
+            this.maxHistoryMs = maxHistoryMs;
             setInitialFormat(sampleRate, channels);
         }
 
@@ -722,7 +785,7 @@ final class SkipAudioDecoder {
         private void setInitialFormat(int sampleRate, int channels) {
             this.sampleRate = sampleRate;
             this.channels = channels;
-            int capacityFrames = (int) (MAX_HISTORY_MS * sampleRate / 1_000) + 1;
+            int capacityFrames = (int) (maxHistoryMs * sampleRate / 1_000) + 1;
             values = new float[capacityFrames * channels];
             sums = new double[channels];
             firstSlot = 0;
@@ -735,6 +798,90 @@ final class SkipAudioDecoder {
 
         void append(float[] frame, double timeUs, double durationUs) throws IOException {
             appendFrame(frame, 0, timeUs, durationUs);
+        }
+
+        void appendMonoBatch(float[] samples, int count, double startTimeUs, double durationUs) throws IOException {
+            if (count <= 0) {
+                return;
+            }
+            double alignedStartUs = previousInputEndUs >= 0
+                    ? alignTimestamp(previousInputEndUs, startTimeUs) : startTimeUs;
+            double outputUs = 1_000_000.0 / sampleRate;
+            double sum = sums[0];
+            int capacity = values.length;
+            if (nextFrame == Long.MIN_VALUE) {
+                nextFrame = (long) Math.ceil(alignedStartUs * sampleRate / 1_000_000.0 - 0.0000001);
+                binStartUs = nextFrame * outputUs;
+            }
+            double timeUs = alignedStartUs;
+            for (int index = 0; index < count; index++) {
+                float sample = samples[index];
+                double endUs = timeUs + durationUs;
+                double fromUs = Math.max(timeUs, binStartUs + filledUs);
+                while (fromUs < endUs - 0.0001) {
+                    double amount = Math.min(endUs - fromUs, outputUs - filledUs);
+                    sum += sample * amount;
+                    filledUs += amount;
+                    fromUs += amount;
+                    if (filledUs >= outputUs - 0.0001) {
+                        addMono((float) (sum / outputUs), nextFrame++, capacity);
+                        binStartUs += outputUs;
+                        filledUs = 0;
+                        sum = 0;
+                    }
+                }
+                timeUs = endUs;
+            }
+            sums[0] = sum;
+            previousInputEndUs = timeUs;
+        }
+
+        void appendMono(float sample, double timeUs, double durationUs) throws IOException {
+            if (previousInputEndUs >= 0) {
+                timeUs = alignTimestamp(previousInputEndUs, timeUs);
+            }
+            previousInputEndUs = timeUs + durationUs;
+            double outputUs = 1_000_000.0 / sampleRate;
+            if (nextFrame == Long.MIN_VALUE) {
+                nextFrame = (long) Math.ceil(timeUs * sampleRate / 1_000_000.0 - 0.0000001);
+                binStartUs = nextFrame * outputUs;
+            }
+            double fromUs = Math.max(timeUs, binStartUs + filledUs);
+            double endUs = timeUs + durationUs;
+            double sum = sums[0];
+            int capacity = values.length;
+            while (fromUs < endUs - 0.0001) {
+                double amount = Math.min(endUs - fromUs, outputUs - filledUs);
+                sum += sample * amount;
+                filledUs += amount;
+                fromUs += amount;
+                if (filledUs >= outputUs - 0.0001) {
+                    addMono((float) (sum / outputUs), nextFrame++, capacity);
+                    binStartUs += outputUs;
+                    filledUs = 0;
+                    sum = 0;
+                }
+            }
+            sums[0] = sum;
+        }
+
+        private void addMono(float sample, long frameIndex, int capacity) {
+            if (frameCount == 0) {
+                firstFrame = frameIndex;
+            }
+            int slot;
+            if (frameCount == capacity) {
+                slot = firstSlot;
+                firstSlot = firstSlot + 1 == capacity ? 0 : firstSlot + 1;
+                firstFrame++;
+            } else {
+                slot = firstSlot + frameCount;
+                if (slot >= capacity) {
+                    slot -= capacity;
+                }
+                frameCount++;
+            }
+            values[slot] = sample;
         }
 
         private void appendFrame(float[] frames, int frame, double timeUs, double durationUs) throws IOException {
@@ -825,9 +972,13 @@ final class SkipAudioDecoder {
             int frames = (int) Math.max(0, availableEnd - availableStart);
             float[] result = new float[frames * channels];
             int capacity = values.length / channels;
-            for (int frame = 0; frame < frames; frame++) {
-                int slot = (int) ((firstSlot + availableStart - firstFrame + frame) % capacity);
-                System.arraycopy(values, slot * channels, result, frame * channels, channels);
+            if (frames > 0) {
+                int startSlot = (int) ((firstSlot + availableStart - firstFrame) % capacity);
+                int firstChunk = Math.min(frames, capacity - startSlot);
+                System.arraycopy(values, startSlot * channels, result, 0, firstChunk * channels);
+                if (firstChunk < frames) {
+                    System.arraycopy(values, 0, result, firstChunk * channels, (frames - firstChunk) * channels);
+                }
             }
             boolean hasBeginning = availableStart == requestedStart;
             boolean complete = hasBeginning && (availableEnd >= requestedEnd || eof) && !cacheMiss;
@@ -869,6 +1020,39 @@ final class SkipAudioDecoder {
                 this.sampleRate = sampleRate;
                 this.channels = channels;
                 values = new float[capacityFrames * channels];
+            }
+        }
+
+        void appendMonoBatch(float[] samples, int count, double startTimeUs, double durationUs) throws IOException {
+            if (count <= 0) {
+                return;
+            }
+            double alignedStartUs = previousInputEndUs >= 0
+                    ? alignTimestamp(previousInputEndUs, startTimeUs) : startTimeUs;
+            previousInputEndUs = alignedStartUs + count * durationUs;
+            if (capacityFrames == 0) {
+                history.appendMonoBatch(samples, count, alignedStartUs, durationUs);
+                return;
+            }
+            double timeUs = alignedStartUs;
+            for (int index = 0; index < count; index++) {
+                if (frameCount == capacityFrames) {
+                    history.appendMono(values[firstFrame], firstTimeUs, this.frameUs);
+                    firstFrame = firstFrame + 1 == capacityFrames ? 0 : firstFrame + 1;
+                    firstTimeUs += this.frameUs;
+                    frameCount--;
+                }
+                int slot = firstFrame + frameCount;
+                if (slot >= capacityFrames) {
+                    slot -= capacityFrames;
+                }
+                values[slot] = samples[index];
+                if (frameCount == 0) {
+                    firstTimeUs = timeUs;
+                    this.frameUs = durationUs;
+                }
+                frameCount++;
+                timeUs += durationUs;
             }
         }
 
@@ -945,6 +1129,7 @@ final class SkipAudioDecoder {
         private final WaveformProgressListener progressListener;
         private final WaveformAccumulator accumulator;
         private final MediaExtractorCompat extractor;
+        private final MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
         private SkipStreamingSource.CachedMediaDataSource streamingSource;
         private MediaCodec codec;
         private boolean codecStarted;
@@ -1051,7 +1236,7 @@ final class SkipAudioDecoder {
             while (!outputEnded && !accumulator.reachedEnd()) {
                 checkInterrupted();
                 boolean queuedInput = queueInput();
-                boolean producedOutput = drainOutput();
+                boolean producedOutput = drainOutputs(queuedInput);
                 if (producedOutput) {
                     emitProgressIfReady();
                 }
@@ -1147,9 +1332,19 @@ final class SkipAudioDecoder {
             inputEnded = true;
         }
 
-        private boolean drainOutput() throws IOException, InterruptedException {
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            int outputIndex = codec.dequeueOutputBuffer(info, CODEC_TIMEOUT_US);
+        private boolean drainOutputs(boolean queuedInput) throws IOException, InterruptedException {
+            boolean produced = false;
+            while (!outputEnded && !accumulator.reachedEnd() && drainOutput(0)) {
+                produced = true;
+            }
+            if (!produced && !queuedInput && !outputEnded && !accumulator.reachedEnd()) {
+                produced = drainOutput(CODEC_TIMEOUT_US);
+            }
+            return produced;
+        }
+
+        private boolean drainOutput(long timeoutUs) throws IOException, InterruptedException {
+            int outputIndex = codec.dequeueOutputBuffer(bufferInfo, timeoutUs);
             if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 MediaFormat format = codec.getOutputFormat();
                 int outputSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
@@ -1172,28 +1367,28 @@ final class SkipAudioDecoder {
             }
             try {
                 ByteBuffer buffer = codec.getOutputBuffer(outputIndex);
-                if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                if (bufferInfo.size > 0 && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                     if (buffer == null) {
                         throw new IOException("Decoder output buffer unavailable");
                     }
                     int frameBytes = bytesPerSample(encoding) * channels;
-                    if (info.size % frameBytes != 0) {
+                    if (bufferInfo.size % frameBytes != 0) {
                         throw new IOException("Invalid decoder PCM output");
                     }
-                    int frames = info.size / frameBytes;
+                    int frames = bufferInfo.size / frameBytes;
                     int skippedFrames = Math.min(frames, remainingEncoderDelayFrames);
                     remainingEncoderDelayFrames -= skippedFrames;
                     double frameUs = 1_000_000.0 / sampleRate;
                     double mappedTimeUs = outputTimeUs(
-                            info.presentationTimeUs, skippedFrames, sampleRate, encoderDelayUs);
+                            bufferInfo.presentationTimeUs, skippedFrames, sampleRate, encoderDelayUs);
                     double timeUs = alignWaveformTimestamp(previousEndUs, mappedTimeUs);
                     if (frames > skippedFrames) {
-                        accumulator.append(buffer, info.offset, info.size, encoding, channels,
+                        accumulator.append(buffer, bufferInfo.offset, bufferInfo.size, encoding, channels,
                                 sampleRate, skippedFrames, timeUs);
                         previousEndUs = timeUs + (frames - skippedFrames) * frameUs;
                     }
                 }
-                outputEnded = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                outputEnded = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 return true;
             } finally {
                 codec.releaseOutputBuffer(outputIndex, false);
@@ -1329,38 +1524,68 @@ final class SkipAudioDecoder {
 
         private void appendPcm16(ByteBuffer buffer, int channels, double frameUs,
                                  double timeUs, int firstFrame, int usableFrames) throws InterruptedException {
-            int currentBucket = -1;
-            float bucketMin = 0;
-            float bucketMax = 0;
-            for (int frame = firstFrame; frame < usableFrames; frame++) {
-                if ((frame & 2047) == 0) {
-                    checkInterrupted();
-                }
+            int frame = firstFrame;
+            int frameBytes = channels * 2;
+            while (frame < usableFrames && timeUs + frame * frameUs < startUs) {
+                buffer.position(buffer.position() + frameBytes);
+                frame++;
+            }
+            double bucketDurationUs = durationUs / pointCount;
+            double invFrameUs = 1.0 / frameUs;
+            while (frame < usableFrames) {
+                checkInterrupted();
                 double frameTimeUs = timeUs + frame * frameUs;
-                if (frameTimeUs < startUs) {
-                    buffer.position(buffer.position() + channels * 2);
-                    continue;
-                }
                 if (frameTimeUs >= endUs) {
                     reachedWindowEnd = true;
                     break;
                 }
                 int bucket = bucketFor(frameTimeUs);
-                float sample = readPcm16Mono(buffer, channels);
-                if (bucket != currentBucket) {
-                    if (currentBucket >= 0) {
-                        recordBucket(currentBucket, bucketMin, bucketMax);
-                    }
-                    currentBucket = bucket;
-                    bucketMin = Math.min(0, sample);
-                    bucketMax = Math.max(0, sample);
-                } else {
-                    bucketMin = Math.min(bucketMin, sample);
-                    bucketMax = Math.max(bucketMax, sample);
+                double limitUs = Math.min(endUs, startUs + (bucket + 1) * bucketDurationUs);
+                int endFrame = Math.min(usableFrames, (int) Math.ceil((limitUs - timeUs) * invFrameUs - 0.000000001));
+                if (endFrame <= frame) {
+                    endFrame = frame + 1;
                 }
-            }
-            if (currentBucket >= 0) {
-                recordBucket(currentBucket, bucketMin, bucketMax);
+                while (endFrame > frame + 1 && timeUs + (endFrame - 1) * frameUs >= limitUs) {
+                    endFrame--;
+                }
+                int count = endFrame - frame;
+                if (channels == 1) {
+                    int minShort = 0;
+                    int maxShort = 0;
+                    for (int i = 0; i < count; i++) {
+                        int sample = buffer.getShort();
+                        if (sample < minShort) {
+                            minShort = sample;
+                        }
+                        if (sample > maxShort) {
+                            maxShort = sample;
+                        }
+                    }
+                    recordBucket(bucket, minShort / 32_768f, maxShort / 32_768f);
+                } else if (channels == 2) {
+                    int minSum = 0;
+                    int maxSum = 0;
+                    for (int i = 0; i < count; i++) {
+                        int sample = buffer.getShort() + buffer.getShort();
+                        if (sample < minSum) {
+                            minSum = sample;
+                        }
+                        if (sample > maxSum) {
+                            maxSum = sample;
+                        }
+                    }
+                    recordBucket(bucket, minSum / 65_536f, maxSum / 65_536f);
+                } else {
+                    float bucketMin = 0;
+                    float bucketMax = 0;
+                    for (int i = 0; i < count; i++) {
+                        float sample = readPcm16Mono(buffer, channels);
+                        bucketMin = Math.min(bucketMin, sample);
+                        bucketMax = Math.max(bucketMax, sample);
+                    }
+                    recordBucket(bucket, bucketMin, bucketMax);
+                }
+                frame = endFrame;
             }
         }
 

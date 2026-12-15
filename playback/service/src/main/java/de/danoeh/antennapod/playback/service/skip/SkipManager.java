@@ -980,8 +980,8 @@ public final class SkipManager {
                             continue;
                         }
                         checkCancelled();
-                        List<SkipFingerprint.Match> matches = SkipFingerprint.findMatches(sample.fingerprint, target,
-                                decoded.startMs, 0.82f);
+                        List<SkipFingerprint.Match> matches = SkipFingerprint.findMatchesRefined(
+                                sample.fingerprint, target, decoded.samples, decoded.startMs, 0.82f);
                         if (BuildConfig.DEBUG && Log.isLoggable(MATCH_TAG, Log.DEBUG)) {
                             SkipFingerprint.MatchDetails details = SkipFingerprint.findBestMatchDetails(
                                     sample.fingerprint, target, decoded.startMs);
@@ -1451,8 +1451,8 @@ public final class SkipManager {
 
     private static void validateRange(long startMs, long endMs) {
         if (startMs < 0 || endMs > Long.MAX_VALUE / 1_000 || endMs <= startMs
-                || endMs - startMs < 500 || endMs - startMs > 30_000) {
-            throw new IllegalArgumentException("Audio range must be between 500ms and 30s");
+                || endMs - startMs < 250 || endMs - startMs > 30_000) {
+            throw new IllegalArgumentException("Audio range must be between 250ms and 30s");
         }
     }
 

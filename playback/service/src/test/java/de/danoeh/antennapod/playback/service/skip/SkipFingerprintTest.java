@@ -6,6 +6,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -164,11 +165,186 @@ public class SkipFingerprintTest {
     public void loudBriefBurstPassesPcmEnergyButHasTooFewAudibleFrames() {
         float[] reference = new float[8_000 * 4];
         float[] audible = audio(8_000, 1, 17);
-        System.arraycopy(audible, 0, reference, 8_000, 800);
+        System.arraycopy(audible, 0, reference, 8_000, 400);
         assertTrue(SkipFingerprint.isUsable(reference));
         AudioFingerprint fingerprint = SkipFingerprint.fromPcm(reference, 8_000);
         assertFalse(SkipFingerprint.isUsable(fingerprint));
         assertTrue(SkipFingerprint.findMatches(fingerprint, fingerprint, 0, 0.82f).isEmpty());
+    }
+
+    @Test
+    public void subHopRefinementRestoresNearPerfectScoreAndMillisecondAccuracyOnUnalignedSample() {
+        float[] episode = audio(8_000, 12, 53);
+        int sampleStartMs = 1_016;
+        int sampleStartIndex = sampleStartMs * 8;
+        float[] reference = Arrays.copyOfRange(episode, sampleStartIndex, sampleStartIndex + 3 * 8_000);
+        AudioFingerprint sample = SkipFingerprint.fromPcm(reference, 8_000);
+        AudioFingerprint target = SkipFingerprint.fromPcm(episode, 8_000);
+
+        List<SkipFingerprint.Match> coarse = SkipFingerprint.findMatches(sample, target, 0, 0.82f);
+        List<SkipFingerprint.Match> refined = SkipFingerprint.findMatchesRefined(
+                sample, target, episode, 0, 0.82f);
+
+        assertEquals(1, coarse.size());
+        assertTrue("Expected coarse phase misalignment to degrade score: " + coarse.get(0).score,
+                coarse.get(0).score < 0.99f);
+        assertEquals(1, refined.size());
+        assertTrue("Expected refined score >= 0.99, got " + refined.get(0).score,
+                refined.get(0).score >= 0.99f);
+        assertEquals(sampleStartMs, refined.get(0).startMs, 4);
+
+        for (int phaseMs = 0; phaseMs < SkipFingerprint.HOP_MS; phaseMs++) {
+            int offsetMs = 2_000 + phaseMs;
+            float[] phaseSample = Arrays.copyOfRange(episode, offsetMs * 8, offsetMs * 8 + 2 * 8_000);
+            List<SkipFingerprint.Match> phaseMatches = SkipFingerprint.findMatchesRefined(
+                    SkipFingerprint.fromPcm(phaseSample, 8_000), target, episode, 0, 0.82f);
+            assertEquals("phase=" + phaseMs, 1, phaseMatches.size());
+            assertTrue("phase=" + phaseMs + " score=" + phaseMatches.get(0).score,
+                    phaseMatches.get(0).score >= 0.99f);
+            assertEquals("phase=" + phaseMs, offsetMs, phaseMatches.get(0).startMs, 4);
+        }
+    }
+
+    @Test
+    public void precomputedFftAndLookupTableMatchReferenceMathBitForBit() {
+        float[] pcm = new float[8_000 * 4];
+        float[] signal = audio(8_000, 3, 73);
+        System.arraycopy(signal, 0, pcm, 4_000, signal.length);
+        AudioFingerprint actual = SkipFingerprint.fromPcm(pcm, 8_000);
+        int[] expectedHashes = referenceFromPcm(pcm);
+
+        assertArrayEquals(expectedHashes, actual.hashes);
+
+        float[] other = audio(8_000, 4, 29);
+        AudioFingerprint otherFp = SkipFingerprint.fromPcm(other, 8_000);
+        int[] otherExpected = referenceFromPcm(other);
+        assertArrayEquals(otherExpected, otherFp.hashes);
+
+        int refDistance = 0;
+        for (int i = 0; i < expectedHashes.length; i++) {
+            refDistance += referenceFrameDistance(expectedHashes[i], otherExpected[i]);
+        }
+        float expectedSimilarity = 1f - refDistance / (float) (expectedHashes.length * 32);
+        assertEquals(expectedSimilarity, SkipFingerprint.similarity(actual, otherFp), 0f);
+    }
+
+    @Test
+    public void recognizesTwoHundredFiftyMillisecondJingleWithoutMatchingUnrelatedAudio() {
+        float[] jingle = Arrays.copyOf(audio(8_000, 1, 17), 2_000);
+        assertTrue(SkipFingerprint.isUsable(jingle));
+        AudioFingerprint sample = SkipFingerprint.fromPcm(jingle, 8_000);
+        assertEquals(6, sample.frameCount());
+        assertTrue(SkipFingerprint.isUsable(sample));
+
+        for (int phaseMs = 0; phaseMs < SkipFingerprint.HOP_MS; phaseMs++) {
+            float[] episode = audio(8_000, 6, 53);
+            int startMs = 2_000 + phaseMs;
+            System.arraycopy(jingle, 0, episode, startMs * 8, jingle.length);
+            AudioFingerprint target = SkipFingerprint.fromPcm(episode, 8_000);
+            List<SkipFingerprint.Match> matches = SkipFingerprint.findMatchesRefined(
+                    sample, target, episode, 0, 0.82f);
+            assertEquals("phase=" + phaseMs, 1, matches.size());
+            assertTrue("phase=" + phaseMs + " score=" + matches.get(0).score,
+                    matches.get(0).score >= 0.99f);
+            assertEquals("phase=" + phaseMs, startMs, matches.get(0).startMs, 4);
+        }
+
+        for (long seed : new long[] {91, 107, 211}) {
+            float[] unrelated = audio(8_000, 12, seed);
+            AudioFingerprint unrelatedTarget = SkipFingerprint.fromPcm(unrelated, 8_000);
+            assertTrue(SkipFingerprint.findMatchesRefined(
+                    sample, unrelatedTarget, unrelated, 0, 0.82f).isEmpty());
+        }
+        float[] silence = new float[8_000 * 6];
+        assertTrue(SkipFingerprint.findMatchesRefined(
+                sample, SkipFingerprint.fromPcm(silence, 8_000), silence, 0, 0.82f).isEmpty());
+    }
+
+    private static int[] referenceFromPcm(float[] samples) {
+        int frameSize = 512;
+        int hopSize = 256;
+        int frameCount = 1 + (samples.length - frameSize) / hopSize;
+        int[] hashes = new int[frameCount];
+        for (int frame = 0; frame < frameCount; frame++) {
+            double[] real = new double[frameSize];
+            double[] imag = new double[frameSize];
+            double energy = 0;
+            for (int i = 0; i < frameSize; i++) {
+                double value = samples[frame * hopSize + i]
+                        * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (frameSize - 1)));
+                real[i] = value;
+                energy += value * value;
+            }
+            for (int i = 1, j = 0; i < frameSize; i++) {
+                int bit = frameSize >> 1;
+                for (; (j & bit) != 0; bit >>= 1) {
+                    j ^= bit;
+                }
+                j ^= bit;
+                if (i < j) {
+                    double swap = real[i];
+                    real[i] = real[j];
+                    real[j] = swap;
+                }
+            }
+            for (int length = 2; length <= frameSize; length <<= 1) {
+                double angle = -2 * Math.PI / length;
+                double stepReal = Math.cos(angle);
+                double stepImag = Math.sin(angle);
+                for (int offset = 0; offset < frameSize; offset += length) {
+                    double curReal = 1;
+                    double curImag = 0;
+                    int half = length / 2;
+                    for (int i = 0; i < half; i++) {
+                        int even = offset + i;
+                        int odd = even + half;
+                        double prodReal = curReal * real[odd] - curImag * imag[odd];
+                        double prodImag = curReal * imag[odd] + curImag * real[odd];
+                        real[odd] = real[even] - prodReal;
+                        imag[odd] = imag[even] - prodImag;
+                        real[even] += prodReal;
+                        imag[even] += prodImag;
+                        double nextReal = curReal * stepReal - curImag * stepImag;
+                        curImag = curReal * stepImag + curImag * stepReal;
+                        curReal = nextReal;
+                    }
+                }
+            }
+            double[] bands = new double[32];
+            for (int band = 0; band < 32; band++) {
+                int low = 6 + band * 7;
+                double sum = 0;
+                for (int bin = low; bin < low + 7; bin++) {
+                    sum += real[bin] * real[bin] + imag[bin] * imag[bin];
+                }
+                bands[band] = sum / 7.0;
+            }
+            if (energy < 0.000001) {
+                hashes[frame] = 0;
+                continue;
+            }
+            double max = 0;
+            for (double band : bands) {
+                max = Math.max(max, band);
+            }
+            for (int band = 0; band < 32; band++) {
+                bands[band] = Math.max(bands[band], max * 0.0001);
+            }
+            int hash = 0;
+            for (int band = 0; band < 32; band++) {
+                if (bands[band] > bands[(band + 11) % 32]) {
+                    hash |= 1 << band;
+                }
+            }
+            hashes[frame] = hash;
+        }
+        return hashes;
+    }
+
+    private static int referenceFrameDistance(int first, int second) {
+        int minority = Math.min(Math.min(Integer.bitCount(first), Integer.bitCount(second)),
+                Math.min(Integer.bitCount(~first), Integer.bitCount(~second)));
+        return minority == 0 ? 32 : Math.min(32, Integer.bitCount(first ^ second) * 16 / minority);
     }
 
     @Test

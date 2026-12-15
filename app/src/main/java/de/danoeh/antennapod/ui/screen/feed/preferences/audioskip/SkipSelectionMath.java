@@ -3,7 +3,7 @@ package de.danoeh.antennapod.ui.screen.feed.preferences.audioskip;
 import java.util.Locale;
 
 final class SkipSelectionMath {
-    static final long MIN_SELECTION_MS = 500;
+    static final long MIN_SELECTION_MS = 250;
     static final long MAX_SELECTION_MS = 30_000;
     static final long MIN_WINDOW_MS = 2_000;
     static final long MAX_WINDOW_MS = 90_000;

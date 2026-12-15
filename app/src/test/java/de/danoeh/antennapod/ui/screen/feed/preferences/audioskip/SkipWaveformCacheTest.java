@@ -1,0 +1,118 @@
+package de.danoeh.antennapod.ui.screen.feed.preferences.audioskip;
+
+import de.danoeh.antennapod.playback.service.skip.SkipWaveform;
+import org.junit.Test;
+
+import java.util.Arrays;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+public class SkipWaveformCacheTest {
+    @Test
+    public void cachesDecodedRangeAndServesZoomedSubrangesWithoutRedecode() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        SkipWaveform initial = constantWaveform(10_000, 30_000, 1_000, -0.4f, 0.7f);
+        cache.put(initial, true);
+
+        assertNull(cache.missingSpan(10_000, 30_000, 120_000));
+        assertNull(cache.missingSpan(14_000, 18_000, 120_000));
+        assertTrue(cache.isCovered(12_000, 16_000));
+
+        SkipWaveform zoomed = cache.slice(14_000, 18_000);
+        assertNotNull(zoomed);
+        assertEquals(14_000, zoomed.startMs);
+        assertEquals(18_000, zoomed.endMs);
+        assertEquals(200, zoomed.maximum.length);
+        assertEquals(-0.4f, zoomed.minimum[100], 0.0001f);
+        assertEquals(0.7f, zoomed.maximum[100], 0.0001f);
+    }
+
+    @Test
+    public void panningRequestsOnlyUncoveredTailAndStitchesSeamlessly() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        cache.put(constantWaveform(10_000, 30_000, 1_000, -0.3f, 0.5f), true);
+
+        SkipWaveformCache.Range rightGap = cache.missingSpan(15_000, 35_000, 120_000);
+        assertNotNull(rightGap);
+        assertEquals(30_000, rightGap.startMs);
+        assertEquals(35_000, rightGap.endMs);
+
+        cache.put(constantWaveform(30_000, 35_000, 250, -0.8f, 0.9f), true);
+        assertNull(cache.missingSpan(15_000, 35_000, 120_000));
+
+        SkipWaveform stitchedRight = cache.slice(15_000, 35_000);
+        assertNotNull(stitchedRight);
+        assertEquals(15_000, stitchedRight.startMs);
+        assertEquals(35_000, stitchedRight.endMs);
+        assertEquals(0.5f, stitchedRight.maximum[100], 0.0001f);
+        assertEquals(0.9f, stitchedRight.maximum[stitchedRight.maximum.length - 10], 0.0001f);
+
+        SkipWaveformCache.Range leftGap = cache.missingSpan(5_000, 25_000, 120_000);
+        assertNotNull(leftGap);
+        assertEquals(5_000, leftGap.startMs);
+        assertEquals(10_000, leftGap.endMs);
+
+        cache.put(constantWaveform(5_000, 10_000, 250, -0.2f, 0.25f), true);
+        assertNull(cache.missingSpan(5_000, 35_000, 120_000));
+        SkipWaveform full = cache.slice(5_000, 35_000);
+        assertNotNull(full);
+        assertEquals(5_000, full.startMs);
+        assertEquals(35_000, full.endMs);
+        assertEquals(0.25f, full.maximum[10], 0.0001f);
+        assertEquals(0.5f, full.maximum[500], 0.0001f);
+        assertEquals(0.9f, full.maximum[full.maximum.length - 10], 0.0001f);
+    }
+
+    @Test
+    public void zoomOutFillsLeftAndRightGapsAndPadsTinySpans() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        cache.put(constantWaveform(10_000, 20_000, 500, -0.5f, 0.5f), true);
+
+        SkipWaveformCache.Range first = cache.missingSpan(0, 30_000, 60_000);
+        assertNotNull(first);
+        assertEquals(0, first.startMs);
+        assertEquals(10_000, first.endMs);
+        cache.put(constantWaveform(0, 10_000, 500, -0.2f, 0.2f), true);
+
+        SkipWaveformCache.Range second = cache.missingSpan(0, 30_000, 60_000);
+        assertNotNull(second);
+        assertEquals(20_000, second.startMs);
+        assertEquals(30_000, second.endMs);
+        cache.put(constantWaveform(20_000, 30_000, 500, -0.6f, 0.6f), true);
+
+        assertNull(cache.missingSpan(0, 30_000, 60_000));
+
+        SkipWaveformCache.Range tiny = cache.missingSpan(0, 30_050, 60_000);
+        assertNotNull(tiny);
+        assertTrue(tiny.endMs - tiny.startMs >= 100);
+    }
+
+    @Test
+    public void progressiveUpdateExcludesTrailingBucketUntilComplete() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        SkipWaveform partial = constantWaveform(0, 1_000, 20, -0.5f, 0.5f);
+        cache.put(partial, false);
+
+        assertTrue(cache.isCovered(0, 950));
+        assertFalse(cache.isCovered(0, 1_000));
+        SkipWaveform partialSlice = cache.slice(0, 1_000);
+        assertNotNull(partialSlice);
+        assertTrue(partialSlice.endMs < 1_000);
+
+        cache.put(partial, true);
+        assertTrue(cache.isCovered(0, 1_000));
+        assertNull(cache.missingSpan(0, 1_000, 60_000));
+    }
+
+    private static SkipWaveform constantWaveform(long startMs, long endMs, int points, float min, float max) {
+        float[] minimum = new float[points];
+        float[] maximum = new float[points];
+        Arrays.fill(minimum, min);
+        Arrays.fill(maximum, max);
+        return new SkipWaveform(startMs, endMs, minimum, maximum);
+    }
+}

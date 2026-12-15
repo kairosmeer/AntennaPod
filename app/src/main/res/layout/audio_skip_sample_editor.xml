@@ -66,19 +66,23 @@
                 <TextView
                     android:id="@+id/audioSkipCursorTime"
                     style="@style/TextAppearance.Material3.TitleMedium"
-                    android:layout_width="wrap_content"
+                    android:layout_width="100dp"
                     android:layout_height="wrap_content"
+                    android:ellipsize="end"
                     android:fontFeatureSettings="tnum"
+                    android:maxLines="1"
                     android:textColor="?attr/colorOnSurface" />
 
                 <TextView
                     android:id="@+id/audioSkipSelectionDuration"
                     style="@style/TextAppearance.Material3.LabelMedium"
-                    android:layout_width="wrap_content"
+                    android:layout_width="62dp"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:background="@drawable/bg_audio_skip_badge"
                     android:fontFeatureSettings="tnum"
+                    android:gravity="center"
+                    android:maxLines="1"
                     android:paddingHorizontal="8dp"
                     android:paddingVertical="3dp"
                     android:textColor="?attr/colorOnPrimaryContainer" />
@@ -108,11 +112,11 @@
                 <TextView
                     android:id="@+id/audioSkipZoomLabel"
                     style="@style/TextAppearance.Material3.LabelMedium"
-                    android:layout_width="wrap_content"
+                    android:layout_width="48dp"
                     android:layout_height="wrap_content"
                     android:fontFeatureSettings="tnum"
                     android:gravity="center"
-                    android:minWidth="36dp"
+                    android:maxLines="1"
                     android:textColor="?attr/colorOnSurfaceVariant" />
 
                 <com.google.android.material.button.MaterialButton

@@ -337,6 +337,47 @@ public class SkipAudioDecoderTest {
         assertEquals(1_010_000, SkipAudioDecoder.alignWaveformTimestamp(1_000_000, 1_010_000), 0);
     }
 
+    @Test
+    public void monoBatchFastPathMatchesGenericDownmixAndPadding() throws IOException {
+        int sourceRate = 44_100;
+        double frameUs = 1_000_000.0 / sourceRate;
+        int totalFrames = sourceRate * 2;
+        float[] input = new float[totalFrames];
+        for (int i = 0; i < totalFrames; i++) {
+            input[i] = (float) Math.sin(2 * Math.PI * 330 * i / sourceRate) * 0.7f;
+        }
+        for (int paddingFrames : new int[] {0, 1_152}) {
+            SkipAudioDecoder.PcmHistory genericHistory = new SkipAudioDecoder.PcmHistory(8_000, 1, 3_000);
+            SkipAudioDecoder.TrailingPaddingBuffer genericPadding =
+                    new SkipAudioDecoder.TrailingPaddingBuffer(genericHistory, paddingFrames, sourceRate);
+            SkipAudioDecoder.PcmHistory fastHistory = new SkipAudioDecoder.PcmHistory(8_000, 1, 3_000);
+            SkipAudioDecoder.TrailingPaddingBuffer fastPadding =
+                    new SkipAudioDecoder.TrailingPaddingBuffer(fastHistory, paddingFrames, sourceRate);
+
+            float[] single = new float[1];
+            for (int i = 0; i < totalFrames; i++) {
+                single[0] = input[i];
+                genericPadding.append(single, i * frameUs, frameUs);
+            }
+            genericPadding.finish(false);
+
+            int chunk = 1_152;
+            float[] batch = new float[chunk];
+            for (int offset = 0; offset < totalFrames; offset += chunk) {
+                int count = Math.min(chunk, totalFrames - offset);
+                System.arraycopy(input, offset, batch, 0, count);
+                fastPadding.appendMonoBatch(batch, count, offset * frameUs, frameUs);
+            }
+            fastPadding.finish(false);
+
+            SkipAudioDecoder.DecodedAudio expected = genericHistory.result(250, 1_750, false, false);
+            SkipAudioDecoder.DecodedAudio actual = fastHistory.result(250, 1_750, false, false);
+            assertEquals(expected.startMs, actual.startMs);
+            assertEquals(expected.durationMs, actual.durationMs);
+            assertArrayEquals(expected.samples, actual.samples, 0.00001f);
+        }
+    }
+
     private static void append(SkipAudioDecoder.PcmHistory history, int sourceRate,
                                long startMs, long endMs, int batchFrames) throws IOException {
         double frameUs = 1_000_000.0 / sourceRate;

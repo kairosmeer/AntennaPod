@@ -1,22 +1,92 @@
 package de.danoeh.antennapod.playback.service.skip;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Comparator;
 import java.util.concurrent.CancellationException;
 
 public final class SkipFingerprint {
     public static final int SAMPLE_RATE = 8_000;
     public static final int FRAME_MS = 64;
     public static final int HOP_MS = 32;
+    static final int MIN_AUDIBLE_FRAMES = 5;
+    private static final int SHORT_SAMPLE_FRAMES = 10;
+    private static final float SHORT_SAMPLE_THRESHOLD = 0.86f;
+    private static final float COARSE_CANDIDATE_THRESHOLD = 0.72f;
+    private static final int SAMPLES_PER_MS = SAMPLE_RATE / 1_000;
     private static final int FRAME_SIZE = SAMPLE_RATE * FRAME_MS / 1_000;
     private static final int HOP_SIZE = SAMPLE_RATE * HOP_MS / 1_000;
     private static final int BAND_COUNT = 32;
     private static final int FFT_SIZE = 512;
+    private static final int FFT_STAGES = 9;
     private static final float MIN_RMS = 0.004f;
+    private static final int[] FINE_OFFSETS_2MS = {-2, 2};
+    private static final int[] FINE_OFFSETS_1MS = {-1, 1};
+    private static final double[] HANN_WINDOW = buildHannWindow();
+    private static final int[] BIT_REVERSE = buildBitReverse();
+    private static final double[][] TWIDDLE_REAL = new double[FFT_STAGES][];
+    private static final double[][] TWIDDLE_IMAG = new double[FFT_STAGES][];
+    private static final int[][] DISTANCE_TABLE = buildDistanceTable();
+
+    static {
+        for (int stage = 0; stage < FFT_STAGES; stage++) {
+            int length = 1 << (stage + 1);
+            int half = length / 2;
+            double angle = -2 * Math.PI / length;
+            double stepReal = Math.cos(angle);
+            double stepImaginary = Math.sin(angle);
+            double[] realRow = new double[half];
+            double[] imagRow = new double[half];
+            double currentReal = 1;
+            double currentImaginary = 0;
+            for (int i = 0; i < half; i++) {
+                realRow[i] = currentReal;
+                imagRow[i] = currentImaginary;
+                double nextReal = currentReal * stepReal - currentImaginary * stepImaginary;
+                currentImaginary = currentReal * stepImaginary + currentImaginary * stepReal;
+                currentReal = nextReal;
+            }
+            TWIDDLE_REAL[stage] = realRow;
+            TWIDDLE_IMAG[stage] = imagRow;
+        }
+    }
 
     private SkipFingerprint() {
+    }
+
+    private static double[] buildHannWindow() {
+        double[] window = new double[FRAME_SIZE];
+        for (int i = 0; i < FRAME_SIZE; i++) {
+            window[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (FRAME_SIZE - 1));
+        }
+        return window;
+    }
+
+    private static int[] buildBitReverse() {
+        int[] table = new int[FFT_SIZE];
+        for (int i = 1, j = 0; i < FFT_SIZE; i++) {
+            int bit = FFT_SIZE >> 1;
+            for (; (j & bit) != 0; bit >>= 1) {
+                j ^= bit;
+            }
+            j ^= bit;
+            table[i] = j;
+        }
+        return table;
+    }
+
+    private static int[][] buildDistanceTable() {
+        int[][] table = new int[17][33];
+        for (int xorBits = 0; xorBits <= 32; xorBits++) {
+            table[0][xorBits] = 32;
+        }
+        for (int minority = 1; minority <= 16; minority++) {
+            for (int xorBits = 0; xorBits <= 32; xorBits++) {
+                table[minority][xorBits] = Math.min(32, xorBits * 16 / minority);
+            }
+        }
+        return table;
     }
 
     public static AudioFingerprint fromPcm(float[] pcm, int sampleRate) {
@@ -30,9 +100,14 @@ public final class SkipFingerprint {
             throw new IllegalArgumentException("PCM is too short");
         }
         int[] hashes = new int[frameCount];
+        double[] real = new double[FFT_SIZE];
+        double[] imaginary = new double[FFT_SIZE];
+        double[] bands = new double[BAND_COUNT];
         for (int frame = 0; frame < frameCount; frame++) {
-            checkCancelled();
-            hashes[frame] = hashFrame(resampled, frame * HOP_SIZE);
+            if ((frame & 63) == 0) {
+                checkCancelled();
+            }
+            hashes[frame] = hashFrame(resampled, frame * HOP_SIZE, real, imaginary, bands);
         }
         return new AudioFingerprint(SAMPLE_RATE, FRAME_MS, HOP_MS, hashes);
     }
@@ -58,7 +133,12 @@ public final class SkipFingerprint {
                 audibleFrames++;
             }
         }
-        return audibleFrames >= 8;
+        return audibleFrames >= MIN_AUDIBLE_FRAMES;
+    }
+
+    static float effectiveThreshold(int activeFrames, float baseThreshold) {
+        return activeFrames < SHORT_SAMPLE_FRAMES
+                ? Math.max(baseThreshold, SHORT_SAMPLE_THRESHOLD) : baseThreshold;
     }
 
     public static float similarity(AudioFingerprint first, AudioFingerprint second) {
@@ -83,30 +163,83 @@ public final class SkipFingerprint {
                 || sample.frameMs != target.frameMs || sample.hopMs != target.hopMs) {
             return Collections.emptyList();
         }
-        int activeFrames = 0;
-        for (int hash : sample.hashes) {
-            if (hash != 0) {
-                activeFrames++;
-            }
-        }
-        if (activeFrames < 8) {
+        CompactedSample compacted = compactSample(sample);
+        if (compacted == null) {
             return Collections.emptyList();
         }
-        List<Match> matches = new ArrayList<>();
-        int lastFrame = target.frameCount() - sample.frameCount();
-        for (int start = 0; start <= lastFrame; start++) {
+        float effective = effectiveThreshold(compacted.activeFrames, threshold);
+        return findMatchesWithThreshold(compacted, sample.frameCount(), sample.durationMs(),
+                target, targetStartMs, effective);
+    }
+
+    static List<Match> findMatchesRefined(AudioFingerprint sample, AudioFingerprint target,
+                                          float[] targetPcm, long targetStartMs, float threshold) {
+        if (sample.frameCount() > target.frameCount() || sample.sampleRate != target.sampleRate
+                || sample.frameMs != target.frameMs || sample.hopMs != target.hopMs) {
+            return Collections.emptyList();
+        }
+        CompactedSample compacted = compactSample(sample);
+        if (compacted == null) {
+            return Collections.emptyList();
+        }
+        float effective = effectiveThreshold(compacted.activeFrames, threshold);
+        if (targetPcm == null || targetPcm.length < FRAME_SIZE) {
+            return findMatchesWithThreshold(compacted, sample.frameCount(), sample.durationMs(),
+                    target, targetStartMs, effective);
+        }
+        float candidateGate = Math.min(threshold, COARSE_CANDIDATE_THRESHOLD);
+        List<Match> candidates = findMatchesWithThreshold(compacted, sample.frameCount(), sample.durationMs(),
+                target, targetStartMs, candidateGate);
+        if (candidates.isEmpty()) {
+            return Collections.emptyList();
+        }
+        double[] real = new double[FFT_SIZE];
+        double[] imaginary = new double[FFT_SIZE];
+        double[] bands = new double[BAND_COUNT];
+        int requiredSamples = (sample.frameCount() - 1) * HOP_SIZE + FRAME_SIZE;
+        List<Match> refined = new ArrayList<>();
+        for (Match candidate : candidates) {
             checkCancelled();
-            float score = scoreAt(sample, target, start, activeFrames, threshold);
-            if (score >= threshold) {
-                matches.add(new Match(targetStartMs + start * target.hopMs, score));
+            Match best = refineCandidate(compacted, requiredSamples, candidate, targetPcm, targetStartMs,
+                    real, imaginary, bands);
+            if (best.score >= effective) {
+                refined.add(best);
             }
         }
-        matches.sort(Comparator.comparingDouble((Match match) -> -match.score));
+        return selectPeaks(refined, sample.durationMs());
+    }
+
+    private static List<Match> findMatchesWithThreshold(CompactedSample compacted, int sampleFrameCount,
+                                                        int sampleDurationMs, AudioFingerprint target,
+                                                        long targetStartMs, float threshold) {
+        int[] targetHashes = target.hashes;
+        int[] targetMinority = buildMinorityTable(targetHashes);
+        int budget = (int) ((1 - threshold) * compacted.activeFrames * 32);
+        List<Match> matches = new ArrayList<>();
+        int lastFrame = targetHashes.length - sampleFrameCount;
+        for (int start = 0; start <= lastFrame; start++) {
+            if ((start & 63) == 0) {
+                checkCancelled();
+            }
+            float score = scoreAt(compacted, targetHashes, targetMinority, start, budget);
+            if (score >= threshold) {
+                matches.add(new Match(targetStartMs + (long) start * target.hopMs, score));
+            }
+        }
+        return selectPeaks(matches, sampleDurationMs);
+    }
+
+    private static List<Match> selectPeaks(List<Match> matches, int sampleDurationMs) {
+        if (matches.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Collections.sort(matches, (first, second) -> Float.compare(second.score, first.score));
+        long suppressionMs = Math.max(256, sampleDurationMs / 2);
         List<Match> peaks = new ArrayList<>();
         for (Match match : matches) {
             boolean duplicate = false;
             for (Match peak : peaks) {
-                if (Math.abs(peak.startMs - match.startMs) <= Math.max(256, sample.durationMs() / 2)) {
+                if (Math.abs(peak.startMs - match.startMs) <= suppressionMs) {
                     duplicate = true;
                     break;
                 }
@@ -115,19 +248,106 @@ public final class SkipFingerprint {
                 peaks.add(match);
             }
         }
-        peaks.sort(Comparator.comparingLong(match -> match.startMs));
+        Collections.sort(peaks, (first, second) -> Long.compare(first.startMs, second.startMs));
         return peaks;
     }
 
-    private static float scoreAt(AudioFingerprint sample, AudioFingerprint target, int start,
-                                 int activeFrames, float threshold) {
-        int distance = 0;
-        int budget = (int) ((1 - threshold) * activeFrames * 32);
-        for (int offset = 0; offset < sample.frameCount(); offset++) {
-            if (sample.hashes[offset] == 0) {
+    private static Match refineCandidate(CompactedSample compacted, int requiredSamples, Match candidate,
+                                         float[] targetPcm, long targetStartMs,
+                                         double[] real, double[] imaginary, double[] bands) {
+        int totalBits = compacted.activeFrames * 32;
+        int bestDistance = Math.max(0, Math.min(totalBits, Math.round((1f - candidate.score) * totalBits)));
+        if (bestDistance == 0) {
+            return candidate;
+        }
+        long offsetMs = candidate.startMs - targetStartMs;
+        if (offsetMs < 0 || offsetMs * SAMPLES_PER_MS > Integer.MAX_VALUE) {
+            return candidate;
+        }
+        int baseSampleOffset = (int) (offsetMs * SAMPLES_PER_MS);
+        int bestDeltaMs = 0;
+        for (int deltaMs = -16; deltaMs <= 16; deltaMs += 4) {
+            if (deltaMs == 0) {
                 continue;
             }
-            distance += frameDistance(sample.hashes[offset], target.hashes[start + offset]);
+            int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
+            if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
+                continue;
+            }
+            int distance = distanceAtPcm(compacted, targetPcm, sampleOffset, bestDistance,
+                    real, imaginary, bands);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                bestDeltaMs = deltaMs;
+                if (bestDistance == 0) {
+                    return new Match(candidate.startMs + bestDeltaMs, 1f);
+                }
+            }
+        }
+        int coarseBest = bestDeltaMs;
+        for (int step : FINE_OFFSETS_2MS) {
+            int deltaMs = coarseBest + step;
+            int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
+            if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
+                continue;
+            }
+            int distance = distanceAtPcm(compacted, targetPcm, sampleOffset, bestDistance,
+                    real, imaginary, bands);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                bestDeltaMs = deltaMs;
+                if (bestDistance == 0) {
+                    return new Match(candidate.startMs + bestDeltaMs, 1f);
+                }
+            }
+        }
+        int mediumBest = bestDeltaMs;
+        for (int step : FINE_OFFSETS_1MS) {
+            int deltaMs = mediumBest + step;
+            int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
+            if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
+                continue;
+            }
+            int distance = distanceAtPcm(compacted, targetPcm, sampleOffset, bestDistance,
+                    real, imaginary, bands);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                bestDeltaMs = deltaMs;
+                if (bestDistance == 0) {
+                    return new Match(candidate.startMs + bestDeltaMs, 1f);
+                }
+            }
+        }
+        float bestScore = 1f - bestDistance / (float) totalBits;
+        return new Match(candidate.startMs + bestDeltaMs, bestScore);
+    }
+
+    private static int distanceAtPcm(CompactedSample sample, float[] targetPcm, int sampleOffset,
+                                     int bestDistance, double[] real, double[] imaginary, double[] bands) {
+        int distance = 0;
+        for (int index = 0; index < sample.activeFrames; index++) {
+            int frameOffset = sampleOffset + sample.offsets[index] * HOP_SIZE;
+            int targetHash = hashFrame(targetPcm, frameOffset, real, imaginary, bands);
+            int minority = Math.min(sample.minorities[index], minorityOf(targetHash));
+            distance += DISTANCE_TABLE[minority][Integer.bitCount(sample.hashes[index] ^ targetHash)];
+            if (distance >= bestDistance) {
+                return distance;
+            }
+        }
+        return distance;
+    }
+
+    private static float scoreAt(CompactedSample sample, int[] targetHashes, int[] targetMinority,
+                                 int start, int budget) {
+        int distance = 0;
+        int[] offsets = sample.offsets;
+        int[] hashes = sample.hashes;
+        int[] minorities = sample.minorities;
+        int activeFrames = sample.activeFrames;
+        for (int index = 0; index < activeFrames; index++) {
+            int targetIndex = start + offsets[index];
+            int minority = Math.min(minorities[index], targetMinority[targetIndex]);
+            distance += DISTANCE_TABLE[minority][Integer.bitCount(hashes[index] ^ targetHashes[targetIndex])];
             if (distance > budget) {
                 break;
             }
@@ -145,58 +365,111 @@ public final class SkipFingerprint {
                 || sample.frameMs != target.frameMs || sample.hopMs != target.hopMs) {
             return null;
         }
+        CompactedSample compacted = compactSample(sample);
+        if (compacted == null) {
+            return null;
+        }
+        int[] targetHashes = target.hashes;
+        int[] targetMinority = buildMinorityTable(targetHashes);
+        MatchDetails best = null;
+        int lastFrame = targetHashes.length - sample.frameCount();
+        for (int start = 0; start <= lastFrame; start++) {
+            if ((start & 63) == 0) {
+                checkCancelled();
+            }
+            int distance = 0;
+            int mismatchingFrames = 0;
+            for (int index = 0; index < compacted.activeFrames; index++) {
+                int targetIndex = start + compacted.offsets[index];
+                int minority = Math.min(compacted.minorities[index], targetMinority[targetIndex]);
+                int currentDistance = DISTANCE_TABLE[minority][
+                        Integer.bitCount(compacted.hashes[index] ^ targetHashes[targetIndex])];
+                distance += currentDistance;
+                if (currentDistance > 0) {
+                    mismatchingFrames++;
+                }
+            }
+            float score = 1f - distance / (float) (compacted.activeFrames * 32);
+            if (best == null || score > best.match.score) {
+                int[] segmentDistance = new int[4];
+                int[] segmentFrames = new int[4];
+                for (int index = 0; index < compacted.activeFrames; index++) {
+                    int offset = compacted.offsets[index];
+                    int targetIndex = start + offset;
+                    int segment = Math.min(3, offset * 4 / sample.frameCount());
+                    int minority = Math.min(compacted.minorities[index], targetMinority[targetIndex]);
+                    segmentDistance[segment] += DISTANCE_TABLE[minority][
+                            Integer.bitCount(compacted.hashes[index] ^ targetHashes[targetIndex])];
+                    segmentFrames[segment]++;
+                }
+                best = new MatchDetails(new Match(targetStartMs + (long) start * target.hopMs, score),
+                        compacted.activeFrames, mismatchingFrames, distance, segmentDistance, segmentFrames);
+            }
+        }
+        return best;
+    }
+
+    private static CompactedSample compactSample(AudioFingerprint sample) {
         int activeFrames = 0;
         for (int hash : sample.hashes) {
             if (hash != 0) {
                 activeFrames++;
             }
         }
-        if (activeFrames < 8) {
+        if (activeFrames < MIN_AUDIBLE_FRAMES) {
             return null;
         }
-        MatchDetails best = null;
-        int lastFrame = target.frameCount() - sample.frameCount();
-        for (int start = 0; start <= lastFrame; start++) {
-            checkCancelled();
-            int distance = 0;
-            int mismatchingFrames = 0;
-            for (int offset = 0; offset < sample.frameCount(); offset++) {
-                if (sample.hashes[offset] != 0) {
-                    int frameDistance = frameDistance(sample.hashes[offset], target.hashes[start + offset]);
-                    distance += frameDistance;
-                    if (frameDistance > 0) {
-                        mismatchingFrames++;
-                    }
-                }
-            }
-            float score = 1f - distance / (float) (activeFrames * 32);
-            if (best == null || score > best.match.score) {
-                int[] segmentDistance = new int[4];
-                int[] segmentFrames = new int[4];
-                for (int offset = 0; offset < sample.frameCount(); offset++) {
-                    if (sample.hashes[offset] != 0) {
-                        int segment = Math.min(3, offset * 4 / sample.frameCount());
-                        segmentDistance[segment] += frameDistance(
-                                sample.hashes[offset], target.hashes[start + offset]);
-                        segmentFrames[segment]++;
-                    }
-                }
-                best = new MatchDetails(new Match(targetStartMs + start * target.hopMs, score),
-                        activeFrames, mismatchingFrames, distance, segmentDistance, segmentFrames);
+        int[] offsets = new int[activeFrames];
+        int[] hashes = new int[activeFrames];
+        int[] minorities = new int[activeFrames];
+        int write = 0;
+        for (int offset = 0; offset < sample.hashes.length; offset++) {
+            int hash = sample.hashes[offset];
+            if (hash != 0) {
+                offsets[write] = offset;
+                hashes[write] = hash;
+                minorities[write] = minorityOf(hash);
+                write++;
             }
         }
-        return best;
+        return new CompactedSample(activeFrames, offsets, hashes, minorities);
+    }
+
+    private static int[] buildMinorityTable(int[] hashes) {
+        int[] result = new int[hashes.length];
+        for (int i = 0; i < hashes.length; i++) {
+            result[i] = minorityOf(hashes[i]);
+        }
+        return result;
+    }
+
+    private static int minorityOf(int hash) {
+        int ones = Integer.bitCount(hash);
+        return Math.min(ones, 32 - ones);
     }
 
     private static int frameDistance(int first, int second) {
-        int minority = Math.min(Math.min(Integer.bitCount(first), Integer.bitCount(second)),
-                Math.min(Integer.bitCount(~first), Integer.bitCount(~second)));
-        return minority == 0 ? 32 : Math.min(32, Integer.bitCount(first ^ second) * 16 / minority);
+        int minority = Math.min(minorityOf(first), minorityOf(second));
+        return DISTANCE_TABLE[minority][Integer.bitCount(first ^ second)];
     }
 
     private static void checkCancelled() {
         if (Thread.currentThread().isInterrupted()) {
             throw new CancellationException();
+        }
+    }
+
+    private static final class CompactedSample {
+        final int activeFrames;
+        final int[] offsets;
+        final int[] hashes;
+        final int[] minorities;
+
+        CompactedSample(int activeFrames, int[] offsets, int[] hashes, int[] minorities) {
+            this.activeFrames = activeFrames;
+            this.offsets = offsets;
+            this.hashes = hashes;
+            this.minorities = minorities;
         }
     }
 
@@ -246,17 +519,18 @@ public final class SkipFingerprint {
         return output;
     }
 
-    private static int hashFrame(float[] samples, int offset) {
-        double[] real = new double[FFT_SIZE];
-        double[] imaginary = new double[FFT_SIZE];
+    private static int hashFrame(float[] samples, int offset, double[] real, double[] imaginary, double[] bands) {
         double energy = 0;
         for (int i = 0; i < FRAME_SIZE; i++) {
-            double value = samples[offset + i] * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (FRAME_SIZE - 1)));
+            double value = samples[offset + i] * HANN_WINDOW[i];
             real[i] = value;
             energy += value * value;
         }
+        if (energy < 0.000001) {
+            return 0;
+        }
+        Arrays.fill(imaginary, 0);
         fft(real, imaginary);
-        double[] bands = new double[BAND_COUNT];
         for (int band = 0; band < BAND_COUNT; band++) {
             int low = 6 + band * 7;
             int high = low + 7;
@@ -266,13 +540,10 @@ public final class SkipFingerprint {
             }
             bands[band] = sum / Math.max(1, high - low);
         }
-        if (energy < 0.000001) {
-            return 0;
-        }
         int hash = 0;
         double maximum = 0;
-        for (double band : bands) {
-            maximum = Math.max(maximum, band);
+        for (int band = 0; band < BAND_COUNT; band++) {
+            maximum = Math.max(maximum, bands[band]);
         }
         for (int band = 0; band < BAND_COUNT; band++) {
             bands[band] = Math.max(bands[band], maximum * 0.0001);
@@ -286,30 +557,25 @@ public final class SkipFingerprint {
     }
 
     private static void fft(double[] real, double[] imaginary) {
-        int n = real.length;
-        for (int i = 1, j = 0; i < n; i++) {
-            int bit = n >> 1;
-            for (; (j & bit) != 0; bit >>= 1) {
-                j ^= bit;
-            }
-            j ^= bit;
+        for (int i = 1; i < FFT_SIZE; i++) {
+            int j = BIT_REVERSE[i];
             if (i < j) {
                 double swap = real[i];
                 real[i] = real[j];
                 real[j] = swap;
             }
         }
-        for (int length = 2; length <= n; length <<= 1) {
-            double angle = -2 * Math.PI / length;
-            double wReal = Math.cos(angle);
-            double wImaginary = Math.sin(angle);
-            for (int offset = 0; offset < n; offset += length) {
-                double currentReal = 1;
-                double currentImaginary = 0;
-                int half = length / 2;
+        for (int stage = 0; stage < FFT_STAGES; stage++) {
+            int length = 1 << (stage + 1);
+            int half = length / 2;
+            double[] twiddleReal = TWIDDLE_REAL[stage];
+            double[] twiddleImag = TWIDDLE_IMAG[stage];
+            for (int offset = 0; offset < FFT_SIZE; offset += length) {
                 for (int i = 0; i < half; i++) {
                     int even = offset + i;
                     int odd = even + half;
+                    double currentReal = twiddleReal[i];
+                    double currentImaginary = twiddleImag[i];
                     double productReal = currentReal * real[odd] - currentImaginary * imaginary[odd];
                     double productImaginary = currentReal * imaginary[odd]
                             + currentImaginary * real[odd];
@@ -317,9 +583,6 @@ public final class SkipFingerprint {
                     imaginary[odd] = imaginary[even] - productImaginary;
                     real[even] += productReal;
                     imaginary[even] += productImaginary;
-                    double nextReal = currentReal * wReal - currentImaginary * wImaginary;
-                    currentImaginary = currentReal * wImaginary + currentImaginary * wReal;
-                    currentReal = nextReal;
                 }
             }
         }

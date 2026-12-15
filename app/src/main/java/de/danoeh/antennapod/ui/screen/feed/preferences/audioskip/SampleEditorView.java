@@ -3,13 +3,16 @@ package de.danoeh.antennapod.ui.screen.feed.preferences.audioskip;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
 import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
@@ -45,7 +48,10 @@ import com.google.android.material.progressindicator.LinearProgressIndicator;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import de.danoeh.antennapod.R;
 import de.danoeh.antennapod.model.feed.Feed;
@@ -72,11 +78,15 @@ import io.reactivex.rxjava3.schedulers.Schedulers;
 @SuppressLint("ViewConstructor")
 public final class SampleEditorView extends LinearLayout {
     public static final String EXTRA_MARKER = "marker";
-    private static final long DRAG_WAVEFORM_DEBOUNCE_MS = 180;
-    private static final int WAVEFORM_POINTS = 320;
+    private static final long LOCAL_WAVEFORM_DEBOUNCE_MS = 90;
+    private static final long STREAM_WAVEFORM_DEBOUNCE_MS = 180;
+    private static final int MAX_CACHED_EPISODES = 4;
+    private static final int MAX_CHAINED_WAVEFORM_SEGMENTS = 2;
     private static final long SEEK_STEP_MS = 5_000;
     private static final long END_PREVIEW_PREROLL_MS = 1_500;
     private static final long CURSOR_POLL_MS = 33;
+    private static final Map<String, SkipWaveformCache> WAVEFORM_CACHES =
+            new LinkedHashMap<>(MAX_CACHED_EPISODES + 1, 0.75f, true);
 
     private final long feedId;
     private final SkipMarker marker;
@@ -115,6 +125,7 @@ public final class SampleEditorView extends LinearLayout {
     private SkipTask sampleTask;
     private Player mediaPlayer;
     private EpisodeInfo episode;
+    private SkipWaveformCache waveformCache;
     private long episodeDuration;
     private long windowStart;
     private long windowLength;
@@ -367,6 +378,7 @@ public final class SampleEditorView extends LinearLayout {
         cancelSampleExtraction();
         waveformView.setWaveform(null);
         episode = value;
+        waveformCache = cacheForEpisode(value);
         episodeDuration = Math.max(1, value.durationMs);
         long initialPosition = isPreferredEpisode(value) && preferredPosition >= 0 ? preferredPosition : -1;
         SkipSelectionMath.InitialState initial = SkipSelectionMath.initialState(episodeDuration, initialPosition);
@@ -383,24 +395,96 @@ public final class SampleEditorView extends LinearLayout {
         updateHeaderReadouts();
         updateCursorProgress();
         updateStreamControls();
+        applyCachedWaveform(true);
         loadWaveformNow();
+    }
+
+    private static SkipWaveformCache cacheForEpisode(EpisodeInfo value) {
+        String key = episodeCacheKey(value);
+        synchronized (WAVEFORM_CACHES) {
+            SkipWaveformCache cache = WAVEFORM_CACHES.get(key);
+            if (cache == null) {
+                cache = new SkipWaveformCache();
+                WAVEFORM_CACHES.put(key, cache);
+                while (WAVEFORM_CACHES.size() > MAX_CACHED_EPISODES) {
+                    Iterator<Map.Entry<String, SkipWaveformCache>> iterator = WAVEFORM_CACHES.entrySet().iterator();
+                    if (iterator.hasNext()) {
+                        iterator.next();
+                        iterator.remove();
+                    }
+                }
+            }
+            return cache;
+        }
+    }
+
+    private static String episodeCacheKey(EpisodeInfo value) {
+        String base = value.uri + ":" + value.durationMs;
+        if (value.uri.getScheme() == null || "file".equals(value.uri.getScheme())) {
+            String path = value.uri.getPath();
+            if (path != null) {
+                return base + ":" + new File(path).lastModified();
+            }
+        }
+        return base;
+    }
+
+    private static void setTextIfChanged(TextView view, String text) {
+        if (!text.contentEquals(view.getText())) {
+            view.setText(text);
+        }
+    }
+
+    private static void setEnabledIfChanged(View view, boolean enabled) {
+        if (view.isEnabled() != enabled) {
+            view.setEnabled(enabled);
+        }
     }
 
     private void updateCursorProgress() {
         if (!scrubberDragging) {
             windowPosition.setProgress((int) playbackCursor);
         }
-        cursorTimeLabel.setText(AudioSkipRulesActivity.formatTime(playbackCursor));
+        setTextIfChanged(cursorTimeLabel, AudioSkipRulesActivity.formatTime(playbackCursor));
     }
 
     private void updateHeaderReadouts() {
         long duration = Math.max(0, selectionEnd - selectionStart);
-        selectionDurationLabel.setText(SkipSelectionMath.formatCompactDuration(duration));
-        zoomLabel.setText(SkipSelectionMath.formatCompactDuration(windowLength));
+        setTextIfChanged(selectionDurationLabel, SkipSelectionMath.formatCompactDuration(duration));
+        setTextIfChanged(zoomLabel, SkipSelectionMath.formatCompactDuration(windowLength));
         long minLength = Math.min(SkipSelectionMath.MIN_WINDOW_MS, episodeDuration);
         long maxLength = Math.min(SkipSelectionMath.MAX_WINDOW_MS, episodeDuration);
-        zoomIn.setEnabled(episode != null && windowLength > minLength);
-        zoomOut.setEnabled(episode != null && windowLength < maxLength);
+        setEnabledIfChanged(zoomIn, episode != null && windowLength > minLength);
+        setEnabledIfChanged(zoomOut, episode != null && windowLength < maxLength);
+    }
+
+    private void applyCachedWaveform(boolean force) {
+        if (episode == null || waveformCache == null) {
+            return;
+        }
+        long end = Math.min(episodeDuration, windowStart + windowLength);
+        if (end <= windowStart) {
+            return;
+        }
+        if (!force) {
+            SkipWaveform current = waveformView.getWaveform();
+            if (current != null && current.startMs <= windowStart && current.endMs >= end) {
+                return;
+            }
+        }
+        long pad = Math.min(windowLength / 2, 30_000);
+        long sliceStart = Math.max(0, windowStart - pad);
+        long sliceEnd = Math.min(episodeDuration, end + pad);
+        waveformView.setWaveform(waveformCache.slice(sliceStart, sliceEnd));
+    }
+
+    private void updateStreamingCoverageStatus() {
+        if (episode != null && SkipStreamingSource.isStreaming(episode.uri) && waveformCache != null
+                && !waveformCache.isCovered(selectionStart, selectionEnd)) {
+            setStatus(R.string.audio_skip_stream_sample_unavailable, false);
+        } else {
+            setStatus("", false);
+        }
     }
 
     private void loadWaveformNow() {
@@ -413,11 +497,16 @@ public final class SampleEditorView extends LinearLayout {
             return;
         }
         waveformHandler.removeCallbacks(debouncedWaveformLoad);
-        if (!SkipStreamingSource.isStreaming(episode.uri)) {
-            loadWaveform();
+        applyCachedWaveform(false);
+        long end = Math.min(episodeDuration, windowStart + windowLength);
+        if (waveformCache != null && waveformCache.missingSpan(windowStart, end, episodeDuration) == null) {
+            cancelWaveformLoad();
+            updateStreamingCoverageStatus();
             return;
         }
-        waveformHandler.postDelayed(debouncedWaveformLoad, DRAG_WAVEFORM_DEBOUNCE_MS);
+        long delayMs = SkipStreamingSource.isStreaming(episode.uri)
+                ? STREAM_WAVEFORM_DEBOUNCE_MS : LOCAL_WAVEFORM_DEBOUNCE_MS;
+        waveformHandler.postDelayed(debouncedWaveformLoad, delayMs);
     }
 
     private void cancelWaveformLoad() {
@@ -445,11 +534,30 @@ public final class SampleEditorView extends LinearLayout {
             setWaveformLoading(false);
             return;
         }
+        applyCachedWaveform(false);
+        SkipWaveformCache.Range missing = waveformCache != null
+                ? waveformCache.missingSpan(start, end, episodeDuration)
+                : new SkipWaveformCache.Range(start, end);
+        if (missing == null) {
+            setWaveformLoading(false);
+            updateStreamingCoverageStatus();
+            return;
+        }
+        loadWaveformSegment(missing, generation, MAX_CHAINED_WAVEFORM_SEGMENTS);
+    }
+
+    private void loadWaveformSegment(SkipWaveformCache.Range segment, int generation, int remainingSegments) {
+        if (episode == null || destroyed || generation != waveformGeneration) {
+            return;
+        }
         setWaveformLoading(true);
         setStatus("", false);
         updateStreamControls();
-        long focusMs = resolveFocusMs(start, end);
-        waveformTask = manager.extractWaveform(episode.uri, start, end, focusMs, WAVEFORM_POINTS,
+        long focusMs = resolveFocusMs(segment.startMs, segment.endMs);
+        int points = waveformCache != null
+                ? waveformCache.recommendedPointCount(segment.startMs, segment.endMs) : 320;
+        final SkipWaveformCache targetCache = waveformCache;
+        waveformTask = manager.extractWaveform(episode.uri, segment.startMs, segment.endMs, focusMs, points,
                 new SkipWaveformCallback() {
                     @Override
                     public void onProgress(SkipWaveform waveform) {
@@ -457,7 +565,14 @@ public final class SampleEditorView extends LinearLayout {
                             if (destroyed || generation != waveformGeneration) {
                                 return;
                             }
-                            waveformView.setWaveform(waveform);
+                            if (targetCache != null) {
+                                targetCache.put(waveform, false);
+                                long viewEnd = Math.min(episodeDuration, windowStart + windowLength);
+                                SkipWaveform stitched = targetCache.slice(windowStart, viewEnd);
+                                waveformView.setWaveform(stitched != null ? stitched : waveform);
+                            } else {
+                                waveformView.setWaveform(waveform);
+                            }
                         });
                     }
 
@@ -467,13 +582,33 @@ public final class SampleEditorView extends LinearLayout {
                             if (destroyed || generation != waveformGeneration) {
                                 return;
                             }
-                            setWaveformLoading(false);
-                            waveformView.setWaveform(waveform);
-                            if (episode != null && SkipStreamingSource.isStreaming(episode.uri)
-                                    && (selectionStart < waveform.startMs || selectionEnd > waveform.endMs)) {
-                                setStatus(R.string.audio_skip_stream_sample_unavailable, false);
+                            waveformTask = null;
+                            if (targetCache != null) {
+                                targetCache.put(waveform, true);
+                                applyCachedWaveform(true);
+                                long viewEnd = Math.min(episodeDuration, windowStart + windowLength);
+                                boolean fullSegment = waveform.startMs <= segment.startMs + SkipWaveformCache.BUCKET_MS
+                                        && waveform.endMs >= segment.endMs - SkipWaveformCache.BUCKET_MS;
+                                if (remainingSegments > 1 && fullSegment) {
+                                    SkipWaveformCache.Range next = targetCache.missingSpan(
+                                            windowStart, viewEnd, episodeDuration);
+                                    if (next != null
+                                            && next.startMs >= segment.endMs - SkipWaveformCache.BUCKET_MS) {
+                                        loadWaveformSegment(next, generation, remainingSegments - 1);
+                                        return;
+                                    }
+                                }
+                                setWaveformLoading(false);
+                                updateStreamingCoverageStatus();
                             } else {
-                                setStatus("", false);
+                                setWaveformLoading(false);
+                                waveformView.setWaveform(waveform);
+                                if (episode != null && SkipStreamingSource.isStreaming(episode.uri)
+                                        && (selectionStart < waveform.startMs || selectionEnd > waveform.endMs)) {
+                                    setStatus(R.string.audio_skip_stream_sample_unavailable, false);
+                                } else {
+                                    setStatus("", false);
+                                }
                             }
                         });
                     }
@@ -484,11 +619,12 @@ public final class SampleEditorView extends LinearLayout {
                             if (destroyed || generation != waveformGeneration) {
                                 return;
                             }
+                            waveformTask = null;
                             setWaveformLoading(false);
                             if (episode != null && SkipStreamingSource.isStreaming(episode.uri)
                                     && error instanceof SkipStreamingSource.UnavailableException) {
                                 Log.w("SampleEditorView", "Streaming waveform unavailable for "
-                                        + start + "-" + end + " ms", error);
+                                        + segment.startMs + "-" + segment.endMs + " ms", error);
                                 setStatus(R.string.audio_skip_stream_sample_download_required, true);
                             } else {
                                 setStatus(R.string.audio_skip_waveform_unavailable, true);
@@ -552,11 +688,10 @@ public final class SampleEditorView extends LinearLayout {
         loadWaveformNow();
     }
 
-    private void updateSelection() {
+    private void updateSelectionDuringDrag() {
         waveformView.setRange(windowStart, windowStart + windowLength, selectionStart, selectionEnd);
-        setSelectionInputs();
-        updateHeaderReadouts();
-        updateStreamControls();
+        setTextIfChanged(selectionDurationLabel,
+                SkipSelectionMath.formatCompactDuration(Math.max(0, selectionEnd - selectionStart)));
     }
 
     private void setSelectionInputs() {
@@ -590,14 +725,14 @@ public final class SampleEditorView extends LinearLayout {
 
     private void updateStreamControls() {
         if (episode == null) {
-            play.setEnabled(false);
-            save.setEnabled(false);
+            setEnabledIfChanged(play, false);
+            setEnabledIfChanged(save, false);
             return;
         }
         boolean available = !SkipStreamingSource.isStreaming(episode.uri)
                 || SkipStreamingSource.isAvailable(episode.uri);
-        play.setEnabled(available);
-        save.setEnabled(available && sampleTask == null);
+        setEnabledIfChanged(play, available);
+        setEnabledIfChanged(save, available && sampleTask == null);
     }
 
     private void cancelSampleExtraction() {
@@ -1103,6 +1238,9 @@ public final class SampleEditorView extends LinearLayout {
         private static final int MODE_START_HANDLE = 1;
         private static final int MODE_END_HANDLE = 2;
         private static final int MODE_PAN = 3;
+        private static final long EDGE_PAN_MIN_INTERVAL_MS = 16;
+        private static final long EDGE_PAN_MAX_ELAPSED_MS = 100;
+        private static final long EDGE_PAN_WINDOW_DIVISOR_MS = 750;
 
         private final Paint waveformPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint selectedWaveformPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1119,6 +1257,39 @@ public final class SampleEditorView extends LinearLayout {
         private final Path cursorHeadPath = new Path();
         private final ScaleGestureDetector scaleDetector;
         private final float touchSlop;
+        private final float rulerHeight;
+        private final float rulerTickTop;
+        private final float rulerTextY;
+        private final float rulerEdgePad;
+        private final float rulerMinGap;
+        private final float rulerLabelGap;
+        private final float stepPx;
+        private final float minHalfBar;
+        private final float barInset;
+        private final float barAmplitudePad;
+        private final float handleVisibleMargin;
+        private final float handleHitRadius;
+        private final float handleInactiveLineHalf;
+        private final float handleActiveLineHalf;
+        private final float handleInactivePillW;
+        private final float handleActivePillW;
+        private final float handleInactivePillH;
+        private final float handleActivePillH;
+        private final float handleRadius;
+        private final float handleGripOffset;
+        private final float handleGripHalfH;
+        private final float cursorLineTop;
+        private final float cursorTriHalf;
+        private final float cursorTriTop;
+        private final float cursorTriBottom;
+        private final float calloutPadX;
+        private final float calloutEdgePad;
+        private final float calloutTop;
+        private final float calloutBottom;
+        private final float calloutRadius;
+        private final float calloutTextY;
+        private final float edgeMargin;
+
         private SkipWaveform waveform;
         private long rangeStart;
         private long rangeEnd;
@@ -1127,8 +1298,30 @@ public final class SampleEditorView extends LinearLayout {
         private int mode;
         private float downX;
         private float lastX;
+        private long lastEdgePanUptimeMs;
+        private boolean edgePanned;
         private boolean movedBeyondSlop;
         private boolean scaling;
+
+        private boolean rulerDirty = true;
+        private float[] rulerTickLines = new float[64];
+        private int rulerTickLineCount;
+        private String[] rulerLabels = new String[16];
+        private float[] rulerLabelX = new float[16];
+        private int rulerLabelCount;
+
+        private boolean barsDirty = true;
+        private float[] barLines = new float[0];
+        private long[] barMidTimes = new long[0];
+        private int barCount;
+
+        private boolean layerDirty = true;
+        private Bitmap cachedLayer;
+        private Canvas cachedLayerCanvas;
+
+        private long cachedCalloutTimeMs = Long.MIN_VALUE;
+        private String cachedCalloutText = "";
+        private float cachedCalloutWidth;
 
         WaveformView(Context context) {
             super(context);
@@ -1139,6 +1332,38 @@ public final class SampleEditorView extends LinearLayout {
             final int onPrimary = MaterialColors.getColor(this, R.attr.colorOnPrimary);
             final int primaryContainer = MaterialColors.getColor(this, R.attr.colorPrimaryContainer);
             final int errorColor = MaterialColors.getColor(this, R.attr.colorError);
+
+            rulerHeight = dpFloat(24f);
+            rulerTickTop = rulerHeight - dpFloat(5f);
+            rulerTextY = rulerHeight - dpFloat(8f);
+            rulerEdgePad = dpFloat(4f);
+            rulerMinGap = dpFloat(48f);
+            rulerLabelGap = dpFloat(6f);
+            stepPx = dpFloat(3.4f);
+            minHalfBar = dpFloat(1.2f);
+            barInset = dpFloat(4f);
+            barAmplitudePad = dpFloat(8f);
+            handleVisibleMargin = dpFloat(12f);
+            handleHitRadius = dpFloat(30f);
+            handleInactiveLineHalf = dpFloat(1.25f);
+            handleActiveLineHalf = dpFloat(1.8f);
+            handleInactivePillW = dpFloat(6f);
+            handleActivePillW = dpFloat(7f);
+            handleInactivePillH = dpFloat(15f);
+            handleActivePillH = dpFloat(18f);
+            handleRadius = dpFloat(6f);
+            handleGripOffset = dpFloat(2f);
+            handleGripHalfH = dpFloat(6f);
+            cursorLineTop = rulerHeight - dpFloat(6f);
+            cursorTriHalf = dpFloat(5f);
+            cursorTriTop = rulerHeight - dpFloat(10f);
+            cursorTriBottom = rulerHeight - dpFloat(2f);
+            calloutPadX = dpFloat(7f);
+            calloutEdgePad = dpFloat(4f);
+            calloutTop = dpFloat(2f);
+            calloutBottom = rulerHeight - dpFloat(2f);
+            calloutRadius = (calloutBottom - calloutTop) / 2f;
+            edgeMargin = dpFloat(16f);
 
             waveformPaint.setColor(ColorUtils.setAlphaComponent(onSurfaceVariant, 165));
             waveformPaint.setStrokeCap(Paint.Cap.ROUND);
@@ -1173,6 +1398,9 @@ public final class SampleEditorView extends LinearLayout {
             calloutTextPaint.setTextSize(dpFloat(11f));
             calloutTextPaint.setFakeBoldText(true);
             calloutTextPaint.setFontFeatureSettings("tnum");
+            Paint.FontMetrics calloutMetrics = calloutTextPaint.getFontMetrics();
+            calloutTextY = (calloutTop + calloutBottom) / 2f
+                    - (calloutMetrics.ascent + calloutMetrics.descent) / 2f;
 
             scaleDetector = new ScaleGestureDetector(context,
                     new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -1192,16 +1420,21 @@ public final class SampleEditorView extends LinearLayout {
                             long anchor = timeForX(focusX);
                             SkipSelectionMath.WindowRange zoomed = SkipSelectionMath.zoomWindow(
                                     windowStart, windowLength, anchor, detector.getScaleFactor(), episodeDuration);
+                            if (zoomed.startMs == windowStart && zoomed.lengthMs == windowLength) {
+                                return true;
+                            }
                             windowStart = zoomed.startMs;
                             windowLength = zoomed.lengthMs;
+                            applyCachedWaveform(false);
                             setRange(windowStart, windowStart + windowLength, selectionStart, selectionEnd);
-                            updateHeaderReadouts();
+                            setTextIfChanged(zoomLabel, SkipSelectionMath.formatCompactDuration(windowLength));
                             return true;
                         }
 
                         @Override
                         public void onScaleEnd(ScaleGestureDetector detector) {
                             scaling = false;
+                            updateHeaderReadouts();
                             loadWaveformNow();
                         }
                     });
@@ -1211,33 +1444,134 @@ public final class SampleEditorView extends LinearLayout {
             return mode != MODE_NONE || scaling;
         }
 
+        SkipWaveform getWaveform() {
+            return waveform;
+        }
+
         void setWaveform(SkipWaveform waveform) {
+            if (this.waveform == waveform) {
+                return;
+            }
             this.waveform = waveform;
+            barsDirty = true;
+            layerDirty = true;
             invalidate();
         }
 
         void setRange(long rangeStart, long rangeEnd, long start, long end) {
+            boolean rangeChanged = this.rangeStart != rangeStart || this.rangeEnd != rangeEnd;
+            boolean selectionChanged = this.start != start || this.end != end;
+            if (!rangeChanged && !selectionChanged) {
+                return;
+            }
             this.rangeStart = rangeStart;
             this.rangeEnd = rangeEnd;
             this.start = start;
             this.end = end;
+            if (rangeChanged) {
+                rulerDirty = true;
+                barsDirty = true;
+            }
+            layerDirty = true;
             invalidate();
+        }
+
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            rulerDirty = true;
+            barsDirty = true;
+            layerDirty = true;
+            releaseCachedLayer();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            releaseCachedLayer();
+            super.onDetachedFromWindow();
+        }
+
+        private void releaseCachedLayer() {
+            if (cachedLayer != null) {
+                cachedLayer.recycle();
+                cachedLayer = null;
+                cachedLayerCanvas = null;
+            }
+            layerDirty = true;
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            float width = getWidth();
-            float height = getHeight();
-            if (width <= 0 || height <= 0 || rangeEnd <= rangeStart) {
+            int widthInt = getWidth();
+            int heightInt = getHeight();
+            if (widthInt <= 0 || heightInt <= 0 || rangeEnd <= rangeStart) {
                 return;
             }
-            float rulerHeight = dpFloat(24f);
+            float width = widthInt;
+            float height = heightInt;
             float waveTop = rulerHeight;
             float waveHeight = Math.max(1f, height - waveTop);
             float centerY = waveTop + waveHeight / 2f;
 
-            drawRuler(canvas, width, rulerHeight);
+            if (rulerDirty) {
+                rebuildRulerCache(width);
+            }
+            if (barsDirty) {
+                rebuildBarsCache(width, waveTop, waveHeight, centerY);
+            }
+
+            if (isInteracting()) {
+                drawStaticLayer(canvas, width, height, waveTop, centerY);
+            } else {
+                ensureCachedLayer(widthInt, heightInt, width, height, waveTop, centerY);
+                if (cachedLayer != null) {
+                    canvas.drawBitmap(cachedLayer, 0, 0, null);
+                } else {
+                    drawStaticLayer(canvas, width, height, waveTop, centerY);
+                }
+            }
+
+            float left = positionX(start);
+            float right = positionX(end);
+            if (left >= -handleVisibleMargin && left <= width + handleVisibleMargin) {
+                drawHandle(canvas, left, waveTop, height, mode == MODE_START_HANDLE);
+            }
+            if (right >= -handleVisibleMargin && right <= width + handleVisibleMargin) {
+                drawHandle(canvas, right, waveTop, height, mode == MODE_END_HANDLE);
+            }
+
+            float cursorX = positionX(playbackCursor);
+            if (cursorX >= 0 && cursorX <= width) {
+                drawCursor(canvas, cursorX, height);
+            }
+
+            if (mode == MODE_START_HANDLE) {
+                drawCallout(canvas, left, start, width);
+            } else if (mode == MODE_END_HANDLE) {
+                drawCallout(canvas, right, end, width);
+            }
+        }
+
+        private void ensureCachedLayer(int widthInt, int heightInt, float width, float height,
+                                       float waveTop, float centerY) {
+            if (!layerDirty && cachedLayer != null && cachedLayer.getWidth() == widthInt
+                    && cachedLayer.getHeight() == heightInt) {
+                return;
+            }
+            if (cachedLayer == null || cachedLayer.getWidth() != widthInt || cachedLayer.getHeight() != heightInt) {
+                releaseCachedLayer();
+                cachedLayer = Bitmap.createBitmap(widthInt, heightInt, Bitmap.Config.ARGB_8888);
+                cachedLayerCanvas = new Canvas(cachedLayer);
+            } else {
+                cachedLayerCanvas.drawColor(0, PorterDuff.Mode.CLEAR);
+            }
+            drawStaticLayer(cachedLayerCanvas, width, height, waveTop, centerY);
+            layerDirty = false;
+        }
+
+        private void drawStaticLayer(Canvas canvas, float width, float height, float waveTop, float centerY) {
+            drawRuler(canvas, width);
             canvas.drawLine(0, centerY, width, centerY, baselinePaint);
 
             float left = positionX(start);
@@ -1247,65 +1581,85 @@ public final class SampleEditorView extends LinearLayout {
             if (visibleRight > visibleLeft) {
                 canvas.drawRect(visibleLeft, waveTop, visibleRight, height, selectionPaint);
             }
-
-            drawWaveformBars(canvas, width, waveTop, waveHeight, centerY);
-
-            if (left >= -dpFloat(12f) && left <= width + dpFloat(12f)) {
-                drawHandle(canvas, left, waveTop, height, mode == MODE_START_HANDLE);
-            }
-            if (right >= -dpFloat(12f) && right <= width + dpFloat(12f)) {
-                drawHandle(canvas, right, waveTop, height, mode == MODE_END_HANDLE);
-            }
-
-            float cursorX = positionX(playbackCursor);
-            if (cursorX >= 0 && cursorX <= width) {
-                drawCursor(canvas, cursorX, rulerHeight, height);
-            }
-
-            if (mode == MODE_START_HANDLE) {
-                drawCallout(canvas, left, rulerHeight, AudioSkipRulesActivity.formatTime(start), width);
-            } else if (mode == MODE_END_HANDLE) {
-                drawCallout(canvas, right, rulerHeight, AudioSkipRulesActivity.formatTime(end), width);
-            }
+            drawCachedWaveformBars(canvas);
         }
 
-        private void drawRuler(Canvas canvas, float width, float rulerHeight) {
-            canvas.drawLine(0, rulerHeight, width, rulerHeight, rulerLinePaint);
+        private void rebuildRulerCache(float width) {
+            rulerDirty = false;
+            rulerTickLineCount = 0;
+            rulerLabelCount = 0;
             long step = SkipSelectionMath.rulerStepMs(rangeEnd - rangeStart);
             long firstTick = ((rangeStart + step - 1) / step) * step;
-            float minLabelGap = dpFloat(48f);
-            float lastLabelRight = -minLabelGap;
+            float lastLabelRight = -rulerMinGap;
             for (long tick = firstTick; tick <= rangeEnd; tick += step) {
                 float x = positionX(tick);
-                canvas.drawLine(x, rulerHeight - dpFloat(5f), x, rulerHeight, rulerLinePaint);
+                int coordOffset = rulerTickLineCount * 4;
+                if (coordOffset + 4 > rulerTickLines.length) {
+                    float[] grown = new float[rulerTickLines.length * 2];
+                    System.arraycopy(rulerTickLines, 0, grown, 0, rulerTickLines.length);
+                    rulerTickLines = grown;
+                }
+                rulerTickLines[coordOffset] = x;
+                rulerTickLines[coordOffset + 1] = rulerTickTop;
+                rulerTickLines[coordOffset + 2] = x;
+                rulerTickLines[coordOffset + 3] = rulerHeight;
+                rulerTickLineCount++;
+
                 String label = SkipSelectionMath.formatRulerTime(tick, step);
                 float labelWidth = rulerTextPaint.measureText(label);
-                float labelX = Math.max(dpFloat(4f), Math.min(width - labelWidth - dpFloat(4f),
+                float labelX = Math.max(rulerEdgePad, Math.min(width - labelWidth - rulerEdgePad,
                         x - labelWidth / 2f));
-                if (labelX >= lastLabelRight + dpFloat(6f)) {
-                    canvas.drawText(label, labelX, rulerHeight - dpFloat(8f), rulerTextPaint);
+                if (labelX >= lastLabelRight + rulerLabelGap) {
+                    if (rulerLabelCount >= rulerLabels.length) {
+                        String[] grownLabels = new String[rulerLabels.length * 2];
+                        float[] grownX = new float[rulerLabelX.length * 2];
+                        System.arraycopy(rulerLabels, 0, grownLabels, 0, rulerLabels.length);
+                        System.arraycopy(rulerLabelX, 0, grownX, 0, rulerLabelX.length);
+                        rulerLabels = grownLabels;
+                        rulerLabelX = grownX;
+                    }
+                    rulerLabels[rulerLabelCount] = label;
+                    rulerLabelX[rulerLabelCount] = labelX;
+                    rulerLabelCount++;
                     lastLabelRight = labelX + labelWidth;
                 }
             }
         }
 
-        private void drawWaveformBars(Canvas canvas, float width, float waveTop,
-                                      float waveHeight, float centerY) {
+        private void drawRuler(Canvas canvas, float width) {
+            canvas.drawLine(0, rulerHeight, width, rulerHeight, rulerLinePaint);
+            if (rulerTickLineCount > 0) {
+                canvas.drawLines(rulerTickLines, 0, rulerTickLineCount * 4, rulerLinePaint);
+            }
+            for (int i = 0; i < rulerLabelCount; i++) {
+                canvas.drawText(rulerLabels[i], rulerLabelX[i], rulerTextY, rulerTextPaint);
+            }
+        }
+
+        private void rebuildBarsCache(float width, float waveTop, float waveHeight, float centerY) {
+            barsDirty = false;
+            barCount = 0;
             SkipWaveform current = waveform;
             if (current == null || current.maximum.length == 0 || current.endMs <= current.startMs) {
                 return;
             }
-            float stepPx = dpFloat(3.4f);
-            float halfAmplitude = (waveHeight / 2f) - dpFloat(8f);
-            float minHalfBar = dpFloat(1.2f);
+            int maxBars = (int) Math.ceil(width / stepPx) + 2;
+            if (barMidTimes.length < maxBars) {
+                barMidTimes = new long[maxBars];
+                barLines = new float[maxBars * 4];
+            }
+            float halfAmplitude = (waveHeight / 2f) - barAmplitudePad;
+            float minTop = waveTop + barInset;
+            float maxBottom = waveTop + waveHeight - barInset;
             long waveDuration = current.endMs - current.startMs;
             int pointCount = current.maximum.length;
             float visibleStart = Math.max(0, positionX(current.startMs));
             float visibleEnd = Math.min(width, positionX(current.endMs));
-            float startPx = (float) Math.floor(visibleStart / stepPx) * stepPx + stepPx / 2f;
-            for (float x = startPx; x <= visibleEnd; x += stepPx) {
-                long timeStart = timeForX(x - stepPx / 2f);
-                long timeEnd = timeForX(x + stepPx / 2f);
+            float halfStep = stepPx / 2f;
+            float startPx = (float) Math.floor(visibleStart / stepPx) * stepPx + halfStep;
+            for (float x = startPx; x <= visibleEnd && barCount < maxBars; x += stepPx) {
+                long timeStart = timeForX(x - halfStep);
+                long timeEnd = timeForX(x + halfStep);
                 if (timeEnd < current.startMs || timeStart > current.endMs) {
                     continue;
                 }
@@ -1316,58 +1670,96 @@ public final class SampleEditorView extends LinearLayout {
                 float maxAmp = 0;
                 float minAmp = 0;
                 for (int index = from; index <= to; index++) {
-                    maxAmp = Math.max(maxAmp, current.maximum[index]);
-                    minAmp = Math.min(minAmp, current.minimum[index]);
+                    float high = current.maximum[index];
+                    float low = current.minimum[index];
+                    if (high > maxAmp) {
+                        maxAmp = high;
+                    }
+                    if (low < minAmp) {
+                        minAmp = low;
+                    }
                 }
-                float top = Math.max(waveTop + dpFloat(4f),
-                        centerY - Math.max(minHalfBar, maxAmp * halfAmplitude));
-                float bottom = Math.min(waveTop + waveHeight - dpFloat(4f),
+                int coordOffset = barCount * 4;
+                barLines[coordOffset] = x;
+                barLines[coordOffset + 1] = Math.max(minTop, centerY - Math.max(minHalfBar, maxAmp * halfAmplitude));
+                barLines[coordOffset + 2] = x;
+                barLines[coordOffset + 3] = Math.min(maxBottom,
                         centerY + Math.max(minHalfBar, -minAmp * halfAmplitude));
-                long midTime = (timeStart + timeEnd) / 2;
-                Paint paint = midTime >= start && midTime <= end ? selectedWaveformPaint : waveformPaint;
-                canvas.drawLine(x, top, x, bottom, paint);
+                barMidTimes[barCount] = (timeStart + timeEnd) / 2;
+                barCount++;
+            }
+        }
+
+        private void drawCachedWaveformBars(Canvas canvas) {
+            if (barCount == 0) {
+                return;
+            }
+            int firstSelected = barCount;
+            int afterSelected = barCount;
+            for (int i = 0; i < barCount; i++) {
+                long mid = barMidTimes[i];
+                if (mid >= start && mid <= end) {
+                    if (firstSelected == barCount) {
+                        firstSelected = i;
+                    }
+                    afterSelected = i + 1;
+                } else if (mid > end) {
+                    break;
+                }
+            }
+            if (firstSelected == barCount) {
+                canvas.drawLines(barLines, 0, barCount * 4, waveformPaint);
+                return;
+            }
+            if (firstSelected > 0) {
+                canvas.drawLines(barLines, 0, firstSelected * 4, waveformPaint);
+            }
+            int selectedCount = afterSelected - firstSelected;
+            if (selectedCount > 0) {
+                canvas.drawLines(barLines, firstSelected * 4, selectedCount * 4, selectedWaveformPaint);
+            }
+            int trailingCount = barCount - afterSelected;
+            if (trailingCount > 0) {
+                canvas.drawLines(barLines, afterSelected * 4, trailingCount * 4, waveformPaint);
             }
         }
 
         private void drawHandle(Canvas canvas, float x, float waveTop, float height, boolean active) {
-            float lineHalf = dpFloat(active ? 1.8f : 1.25f);
+            float lineHalf = active ? handleActiveLineHalf : handleInactiveLineHalf;
             canvas.drawRect(x - lineHalf, waveTop, x + lineHalf, height, handlePaint);
-            float pillHalfW = dpFloat(active ? 7f : 6f);
-            float pillHalfH = dpFloat(active ? 18f : 15f);
+            float pillHalfW = active ? handleActivePillW : handleInactivePillW;
+            float pillHalfH = active ? handleActivePillH : handleInactivePillH;
             float midY = waveTop + (height - waveTop) / 2f;
             tempRect.set(x - pillHalfW, midY - pillHalfH, x + pillHalfW, midY + pillHalfH);
-            float radius = dpFloat(6f);
-            canvas.drawRoundRect(tempRect, radius, radius, handlePaint);
-            float gripOffset = dpFloat(2f);
-            float gripHalfH = dpFloat(6f);
-            canvas.drawLine(x - gripOffset, midY - gripHalfH, x - gripOffset, midY + gripHalfH, handleGripPaint);
-            canvas.drawLine(x + gripOffset, midY - gripHalfH, x + gripOffset, midY + gripHalfH, handleGripPaint);
+            canvas.drawRoundRect(tempRect, handleRadius, handleRadius, handlePaint);
+            canvas.drawLine(x - handleGripOffset, midY - handleGripHalfH,
+                    x - handleGripOffset, midY + handleGripHalfH, handleGripPaint);
+            canvas.drawLine(x + handleGripOffset, midY - handleGripHalfH,
+                    x + handleGripOffset, midY + handleGripHalfH, handleGripPaint);
         }
 
-        private void drawCursor(Canvas canvas, float cursorX, float rulerHeight, float height) {
-            canvas.drawLine(cursorX, rulerHeight - dpFloat(6f), cursorX, height, cursorPaint);
-            float triHalf = dpFloat(5f);
+        private void drawCursor(Canvas canvas, float cursorX, float height) {
+            canvas.drawLine(cursorX, cursorLineTop, cursorX, height, cursorPaint);
             cursorHeadPath.reset();
-            cursorHeadPath.moveTo(cursorX - triHalf, rulerHeight - dpFloat(10f));
-            cursorHeadPath.lineTo(cursorX + triHalf, rulerHeight - dpFloat(10f));
-            cursorHeadPath.lineTo(cursorX, rulerHeight - dpFloat(2f));
+            cursorHeadPath.moveTo(cursorX - cursorTriHalf, cursorTriTop);
+            cursorHeadPath.lineTo(cursorX + cursorTriHalf, cursorTriTop);
+            cursorHeadPath.lineTo(cursorX, cursorTriBottom);
             cursorHeadPath.close();
             canvas.drawPath(cursorHeadPath, cursorPaint);
         }
 
-        private void drawCallout(Canvas canvas, float x, float rulerHeight, String text, float width) {
-            float padX = dpFloat(7f);
-            float textWidth = calloutTextPaint.measureText(text);
-            float boxWidth = textWidth + padX * 2f;
-            float boxLeft = Math.max(dpFloat(4f), Math.min(width - boxWidth - dpFloat(4f), x - boxWidth / 2f));
-            float boxTop = dpFloat(2f);
-            float boxBottom = rulerHeight - dpFloat(2f);
-            tempRect.set(boxLeft, boxTop, boxLeft + boxWidth, boxBottom);
-            float radius = (boxBottom - boxTop) / 2f;
-            canvas.drawRoundRect(tempRect, radius, radius, calloutBgPaint);
-            Paint.FontMetrics metrics = calloutTextPaint.getFontMetrics();
-            float textY = (boxTop + boxBottom) / 2f - (metrics.ascent + metrics.descent) / 2f;
-            canvas.drawText(text, boxLeft + padX, textY, calloutTextPaint);
+        private void drawCallout(Canvas canvas, float x, long timeMs, float width) {
+            if (timeMs != cachedCalloutTimeMs) {
+                cachedCalloutTimeMs = timeMs;
+                cachedCalloutText = AudioSkipRulesActivity.formatTime(timeMs);
+                cachedCalloutWidth = calloutTextPaint.measureText(cachedCalloutText);
+            }
+            float boxWidth = cachedCalloutWidth + calloutPadX * 2f;
+            float boxLeft = Math.max(calloutEdgePad,
+                    Math.min(width - boxWidth - calloutEdgePad, x - boxWidth / 2f));
+            tempRect.set(boxLeft, calloutTop, boxLeft + boxWidth, calloutBottom);
+            canvas.drawRoundRect(tempRect, calloutRadius, calloutRadius, calloutBgPaint);
+            canvas.drawText(cachedCalloutText, boxLeft + calloutPadX, calloutTextY, calloutTextPaint);
         }
 
         @Override
@@ -1388,6 +1780,8 @@ public final class SampleEditorView extends LinearLayout {
                 }
                 downX = event.getX();
                 lastX = downX;
+                lastEdgePanUptimeMs = 0;
+                edgePanned = false;
                 movedBeyondSlop = false;
                 mode = hitTestMode(downX);
                 invalidate();
@@ -1409,13 +1803,12 @@ public final class SampleEditorView extends LinearLayout {
         }
 
         private int hitTestMode(float touchX) {
-            float hitRadius = dpFloat(30f);
             float startX = positionX(start);
             float endX = positionX(end);
-            boolean startHit = startX >= -hitRadius && startX <= getWidth() + hitRadius
-                    && Math.abs(touchX - startX) <= hitRadius;
-            boolean endHit = endX >= -hitRadius && endX <= getWidth() + hitRadius
-                    && Math.abs(touchX - endX) <= hitRadius;
+            boolean startHit = startX >= -handleHitRadius && startX <= getWidth() + handleHitRadius
+                    && Math.abs(touchX - startX) <= handleHitRadius;
+            boolean endHit = endX >= -handleHitRadius && endX <= getWidth() + handleHitRadius
+                    && Math.abs(touchX - endX) <= handleHitRadius;
             if (startHit && endHit) {
                 return Math.abs(touchX - startX) <= Math.abs(touchX - endX)
                         ? MODE_START_HANDLE : MODE_END_HANDLE;
@@ -1436,19 +1829,21 @@ public final class SampleEditorView extends LinearLayout {
             float clampedX = Math.max(0, Math.min(getWidth(), rawX));
             long value = timeForX(clampedX);
             if (mode == MODE_START_HANDLE) {
-                long newStart = SkipSelectionMath.nudgeStart(
+                selectionStart = SkipSelectionMath.nudgeStart(
                         value - selectionStart, selectionStart, selectionEnd, episodeDuration);
-                selectionStart = newStart;
                 maybeEdgePan(rawX);
-                cancelSampleExtraction();
-                updateSelection();
+                if (sampleTask != null) {
+                    cancelSampleExtraction();
+                }
+                updateSelectionDuringDrag();
             } else if (mode == MODE_END_HANDLE) {
-                long newEnd = SkipSelectionMath.nudgeEnd(
+                selectionEnd = SkipSelectionMath.nudgeEnd(
                         value - selectionEnd, selectionStart, selectionEnd, episodeDuration);
-                selectionEnd = newEnd;
                 maybeEdgePan(rawX);
-                cancelSampleExtraction();
-                updateSelection();
+                if (sampleTask != null) {
+                    cancelSampleExtraction();
+                }
+                updateSelectionDuringDrag();
             } else if (mode == MODE_PAN && movedBeyondSlop) {
                 long delta = (long) ((lastX - rawX) * (rangeEnd - rangeStart) / getWidth());
                 long updatedStart = SkipSelectionMath.panWindow(windowStart, windowLength, delta, episodeDuration);
@@ -1462,31 +1857,54 @@ public final class SampleEditorView extends LinearLayout {
         }
 
         private void maybeEdgePan(float rawX) {
-            float edgeMargin = dpFloat(16f);
-            long step = Math.max(100, windowLength / 40);
-            long shifted = windowStart;
-            if (rawX < edgeMargin && windowStart > 0) {
-                shifted = SkipSelectionMath.panWindow(windowStart, windowLength, -step, episodeDuration);
-            } else if (rawX > getWidth() - edgeMargin && windowStart + windowLength < episodeDuration) {
-                shifted = SkipSelectionMath.panWindow(windowStart, windowLength, step, episodeDuration);
+            boolean nearLeft = rawX < edgeMargin && windowStart > 0;
+            boolean nearRight = rawX > getWidth() - edgeMargin && windowStart + windowLength < episodeDuration;
+            if (!nearLeft && !nearRight) {
+                lastEdgePanUptimeMs = 0;
+                return;
             }
+            long now = SystemClock.uptimeMillis();
+            if (lastEdgePanUptimeMs == 0) {
+                lastEdgePanUptimeMs = now;
+                return;
+            }
+            long elapsedMs = Math.min(EDGE_PAN_MAX_ELAPSED_MS, now - lastEdgePanUptimeMs);
+            if (elapsedMs < EDGE_PAN_MIN_INTERVAL_MS) {
+                return;
+            }
+            lastEdgePanUptimeMs = now;
+            long step = Math.max(1, windowLength * elapsedMs / EDGE_PAN_WINDOW_DIVISOR_MS);
+            long shifted = SkipSelectionMath.panWindow(
+                    windowStart, windowLength, nearLeft ? -step : step, episodeDuration);
             if (shifted != windowStart) {
                 windowStart = shifted;
+                edgePanned = true;
                 scheduleDebouncedWaveformLoad();
             }
         }
 
         private void finishGesture(float rawX, boolean cancelled) {
             disallowParentIntercept(false);
-            int previousMode = mode;
+            final int previousMode = mode;
             mode = MODE_NONE;
+            lastEdgePanUptimeMs = 0;
+            final boolean didEdgePan = edgePanned;
+            edgePanned = false;
             if (!cancelled && previousMode == MODE_PAN && !movedBeyondSlop) {
                 float clampedX = Math.max(0, Math.min(getWidth(), rawX));
                 seekCursor(timeForX(clampedX), false);
             } else if (previousMode == MODE_PAN && movedBeyondSlop) {
                 loadWaveformNow();
             } else if (previousMode == MODE_START_HANDLE || previousMode == MODE_END_HANDLE) {
-                invalidate();
+                setSelectionInputs();
+                updateHeaderReadouts();
+                updateStreamControls();
+                if (didEdgePan) {
+                    loadWaveformNow();
+                } else {
+                    layerDirty = true;
+                    invalidate();
+                }
             }
         }
 

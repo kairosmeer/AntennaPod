@@ -25,7 +25,7 @@ public class SkipSelectionMathTest {
 
         assertEquals(0, state.windowStart);
         assertEquals(0, state.selectionStart);
-        assertEquals(500, state.selectionEnd);
+        assertEquals(250, state.selectionEnd);
         assertEquals(200, state.cursor);
     }
 
@@ -67,9 +67,9 @@ public class SkipSelectionMathTest {
 
     @Test
     public void nudgeRespectsMinimumAndMaximumSelectionDuration() {
-        assertEquals(19_500, SkipSelectionMath.nudgeStart(5_000, 18_000, 20_000, 60_000));
+        assertEquals(19_750, SkipSelectionMath.nudgeStart(5_000, 18_000, 20_000, 60_000));
         assertEquals(10_000, SkipSelectionMath.nudgeStart(-20_000, 20_000, 40_000, 60_000));
-        assertEquals(20_500, SkipSelectionMath.nudgeEnd(-5_000, 20_000, 22_000, 60_000));
+        assertEquals(20_250, SkipSelectionMath.nudgeEnd(-5_000, 20_000, 22_000, 60_000));
         assertEquals(50_000, SkipSelectionMath.nudgeEnd(20_000, 20_000, 45_000, 60_000));
     }
 

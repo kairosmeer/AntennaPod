@@ -916,6 +916,40 @@ public class SkipStreamingAnalysisTest {
         }
     }
 
+    @Test
+    public void unalignedPhaseShortJinglesAchieveNearPerfectScoreInPipeline() throws Exception {
+        String shortFeedId = UUID.randomUUID().toString();
+        float[] startAudio = randomAudio(2_000, 131);
+        float[] endAudio = randomAudio(2_000, 149);
+        SkipSample start = new SkipSample("start", SkipMarker.START, 250, 0,
+                SkipFingerprint.fromPcm(startAudio, 8_000));
+        SkipSample end = new SkipSample("end", SkipMarker.END, 250, 0,
+                SkipFingerprint.fromPcm(endAudio, 8_000));
+        manager.saveRule(shortFeedId, new SkipRule("short-250", "Jingle", true,
+                SkipRule.Type.BETWEEN, 1_000, 30_000, SkipRule.MissingEndBehavior.UNTOUCHED,
+                0, 0, 0, 0, Arrays.asList(start, end)));
+        AudioDecoderShadow.audio = new float[40_000 * 8];
+        System.arraycopy(startAudio, 0, AudioDecoderShadow.audio, 1_016 * 8, startAudio.length);
+        System.arraycopy(endAudio, 0, AudioDecoderShadow.audio, 15_016 * 8, endAudio.length);
+        CountDownLatch ready = new CountDownLatch(1);
+        AtomicReference<SkipAnalysisSnapshot> result = new AtomicReference<>();
+        try (SkipSubscription subscription = manager.observe(shortFeedId, "episode", snapshot -> {
+            if (snapshot.status == SkipAnalysisStatus.READY && !snapshot.occurrences.isEmpty()) {
+                result.set(snapshot);
+                ready.countDown();
+            }
+        })) {
+            manager.analyze(shortFeedId, "episode", Uri.parse("skip-cache://short-250-unaligned"),
+                    40_000, 0, SkipPriority.CURRENT_PLAYBACK);
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            SkipOccurrence occurrence = result.get().occurrences.get(0);
+            assertTrue("Expected refined pipeline score >= 0.99, got " + occurrence.score,
+                    occurrence.score >= 0.99f);
+            assertEquals(1_016, occurrence.startMs, 4);
+            assertEquals(15_266, occurrence.endMs, 4);
+        }
+    }
+
     private static SkipRule fixedRule() {
         int[] hashes = new int[61];
         Arrays.fill(hashes, 0x456789ab);
