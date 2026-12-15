@@ -32,6 +32,10 @@ def resolveKeystoreFile = { String path ->
     moduleFile.exists() ? moduleFile : rootProject.file(path)
 }
 
+def rawReleaseAppIdSuffix = resolveSigningValue("releaseApplicationIdSuffix", "RELEASE_APPLICATION_ID_SUFFIX", "").trim()
+def releaseAppIdSuffix = rawReleaseAppIdSuffix.isEmpty() ? "" : (rawReleaseAppIdSuffix.startsWith(".") ? rawReleaseAppIdSuffix : ".${rawReleaseAppIdSuffix}")
+def releaseAppName = resolveSigningValue("releaseAppName", "RELEASE_APP_NAME", "").trim()
+
 android {
     namespace "de.danoeh.antennapod.wearos"
     enableKotlin true
@@ -70,6 +74,12 @@ android {
             applicationIdSuffix ".debug"
         }
         release {
+            if (!releaseAppIdSuffix.isEmpty()) {
+                applicationIdSuffix releaseAppIdSuffix
+            }
+            if (!releaseAppName.isEmpty()) {
+                resValue "string", "app_name", releaseAppName
+            }
             minifyEnabled true
             shrinkResources true
             signingConfig signingConfigs.releaseConfig

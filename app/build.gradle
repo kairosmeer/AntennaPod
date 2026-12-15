@@ -31,6 +31,10 @@ def resolveKeystoreFile = { String path ->
     moduleFile.exists() ? moduleFile : rootProject.file(path)
 }
 
+def rawReleaseAppIdSuffix = resolveSigningValue("releaseApplicationIdSuffix", "RELEASE_APPLICATION_ID_SUFFIX", "").trim()
+def releaseAppIdSuffix = rawReleaseAppIdSuffix.isEmpty() ? "" : (rawReleaseAppIdSuffix.startsWith(".") ? rawReleaseAppIdSuffix : ".${rawReleaseAppIdSuffix}")
+def releaseAppName = resolveSigningValue("releaseAppName", "RELEASE_APP_NAME", "").trim()
+
 android {
     namespace "de.danoeh.antennapod"
 
@@ -69,7 +73,13 @@ android {
             resValue "string", "provider_authority", "de.danoeh.antennapod.debug.provider"
         }
         release {
-            resValue "string", "provider_authority", "de.danoeh.antennapod.provider"
+            if (!releaseAppIdSuffix.isEmpty()) {
+                applicationIdSuffix releaseAppIdSuffix
+            }
+            resValue "string", "provider_authority", "de.danoeh.antennapod${releaseAppIdSuffix}.provider"
+            if (!releaseAppName.isEmpty()) {
+                resValue "string", "app_name", releaseAppName
+            }
             minifyEnabled true
             shrinkResources true
             signingConfig signingConfigs.releaseConfig
