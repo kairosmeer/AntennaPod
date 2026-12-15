@@ -925,7 +925,7 @@ public final class SkipManager {
                     }
                 }
                 rules = enabledRules;
-                streamingUnsupported &= hasEnabledRules && rules.isEmpty();
+                streamingUnsupported = streamingUnsupported && hasEnabledRules && rules.isEmpty();
             }
             if (callback == null && cacheableSource(audioUri)) {
                 try {
@@ -1534,7 +1534,7 @@ public final class SkipManager {
     private static void notifyCallback(SkipAnalysisCallback callback, SkipAnalysisSnapshot snapshot) {
         try {
             callback.onChanged(snapshot);
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException expected) {
         }
     }
 

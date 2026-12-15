@@ -713,12 +713,12 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         long min = type == SkipRule.Type.BETWEEN ? parseDuration(minInput.getText().toString()) : 0;
         long max = type == SkipRule.Type.BETWEEN ? parseDuration(maxInput.getText().toString()) : 0;
         long fixed = type == SkipRule.Type.FIXED ? parseDuration(fixedInput.getText().toString()) : 0;
-        boolean useStartAsEnd = type == SkipRule.Type.BETWEEN && useStartAsEndInput.isChecked();
+        final boolean useStartAsEnd = type == SkipRule.Type.BETWEEN && useStartAsEndInput.isChecked();
         boolean fixedFallback = type == SkipRule.Type.BETWEEN
                 && missingInput.getSelectedItemPosition() == 1;
         long fallback = fixedFallback ? parseDuration(missingDurationInput.getText().toString()) : 0;
-        long first = parseDuration(firstInput.getText().toString());
-        long last = parseDuration(lastInput.getText().toString());
+        final long first = parseDuration(firstInput.getText().toString());
+        final long last = parseDuration(lastInput.getText().toString());
         if (type == SkipRule.Type.BETWEEN && !isValidBetweenRange(min, max)) {
             return invalid(R.string.audio_skip_validation_range, showValidation);
         }
@@ -877,9 +877,9 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         try {
             testTask = startHint >= 0 && value.type == SkipRule.Type.BETWEEN
                     ? skipManager.testRule(value, episode.uri, episode.durationMs, startHint,
-                    snapshot -> onTestSnapshot(snapshot, episode, startHint))
+                            snapshot -> onTestSnapshot(snapshot, episode, startHint))
                     : skipManager.testRule(value, episode.uri, episode.durationMs,
-                    snapshot -> onTestSnapshot(snapshot, episode, -1));
+                            snapshot -> onTestSnapshot(snapshot, episode, -1));
         } catch (IllegalArgumentException error) {
             testTask = null;
             setValidation(R.string.audio_skip_validation_rule, true);

@@ -25,7 +25,6 @@
     <string name="audio_skip_playback_analyzing_with_skips_short">Analyzing · Skips (%1$d)</string>
     <string name="audio_skip_playback_window_ready_short">Skips (%1$d)</string>
     <string name="audio_skip_playback_download_required_short">Download</string>
-    <string name="audio_skip_playback_error_short">Unavailable</string>
     <string name="audio_skip_playback_diagnostics_only_short">Diagnostics (%1$d)</string>
     <string name="audio_skip_playback_sections_title">Automatic skip sections</string>
     <string name="audio_skip_playback_show_sections">Show detected sections</string>
@@ -37,7 +36,6 @@
     <string name="audio_skip_playback_add_end_marker">Add end marker</string>
     <string name="audio_skip_playback_add_start_marker">Add start marker</string>
     <string name="audio_skip_playback_coverage_accessibility">Analyzed audio from %1$s to %2$s</string>
-    <string name="audio_skip_playback_detected_accessibility">Detected automatic skip section from %1$s to %2$s</string>
     <string name="audio_skip_playback_detected_with_quality_accessibility">Detected automatic skip section from %1$s to %2$s, match quality %3$d percent</string>
     <string name="audio_skip_playback_detected_count_accessibility">Detected automatic skip sections: %1$d</string>
     <string name="audio_skip_playback_diagnostics_count_accessibility">Automatic skip marker diagnostics: %1$d</string>
@@ -1200,7 +1198,6 @@
     <string name="audio_skip_search_unlimited">Entire episode</string>
     <string name="audio_skip_sample_at_position">At %1$s</string>
     <string name="audio_skip_test_rule">Test rule</string>
-    <string name="audio_skip_test_analyzing">Analyzing selected episode...</string>
     <string name="audio_skip_test_analyzing_from">Reading audio from %s...</string>
     <string name="audio_skip_test_analyzing_progress">Reading audio through %s...</string>
     <string name="audio_skip_test_no_matches">No matches found.</string>

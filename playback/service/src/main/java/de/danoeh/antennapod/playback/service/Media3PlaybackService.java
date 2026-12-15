@@ -753,11 +753,15 @@ public class Media3PlaybackService extends MediaLibraryService {
     @Nullable
     private Uri getCurrentSkipSource(@Nullable FeedMedia media) {
         if (media == null || player == null || isCasting() || !player.isCurrentMediaItemSeekable()
-                || !matchesMediaItem(media, player.getCurrentMediaItem())
-                || player.getCurrentMediaItem().localConfiguration == null || player.getDuration() <= 0) {
+                || player.getDuration() <= 0) {
             return null;
         }
-        Uri playbackUri = player.getCurrentMediaItem().localConfiguration.uri;
+        MediaItem currentItem = player.getCurrentMediaItem();
+        if (currentItem == null || currentItem.localConfiguration == null
+                || !matchesMediaItem(media, currentItem)) {
+            return null;
+        }
+        Uri playbackUri = currentItem.localConfiguration.uri;
         if (media.localFileAvailable() && Uri.parse(media.getLocalFileUrl()).equals(playbackUri)) {
             return playbackUri;
         }
@@ -880,11 +884,15 @@ public class Media3PlaybackService extends MediaLibraryService {
 
     private boolean isCurrentSkipSource(@Nullable FeedMedia media) {
         if (skipAnalysisSource == null || media == null || player == null || isCasting()
-                || !player.isCurrentMediaItemSeekable() || !matchesMediaItem(media, player.getCurrentMediaItem())
-                || player.getCurrentMediaItem().localConfiguration == null || player.getDuration() <= 0) {
+                || !player.isCurrentMediaItemSeekable() || player.getDuration() <= 0) {
             return false;
         }
-        Uri playbackUri = player.getCurrentMediaItem().localConfiguration.uri;
+        MediaItem currentItem = player.getCurrentMediaItem();
+        if (currentItem == null || currentItem.localConfiguration == null
+                || !matchesMediaItem(media, currentItem)) {
+            return false;
+        }
+        Uri playbackUri = currentItem.localConfiguration.uri;
         if (SkipStreamingSource.isStreaming(skipAnalysisSource)) {
             return skipAnalysisSource.equals(SkipStreamingSource.getSource(playbackUri));
         }

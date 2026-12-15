@@ -671,7 +671,7 @@ public final class SkipStreamingSource {
                     }
                     try {
                         upstream.close();
-                    } catch (IOException ignored) {
+                    } catch (IOException expected) {
                     } finally {
                         synchronized (this) {
                             cancelled = true;
@@ -929,7 +929,7 @@ public final class SkipStreamingSource {
                 budgetExceeded = true;
                 try {
                     delegate.close();
-                } catch (IOException ignored) {
+                } catch (IOException expected) {
                 }
             }
         }

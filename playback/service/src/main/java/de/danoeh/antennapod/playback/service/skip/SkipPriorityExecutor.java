@@ -89,6 +89,23 @@ final class SkipPriorityExecutor {
         }
 
         @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof PrioritizedTask)) {
+                return false;
+            }
+            PrioritizedTask task = (PrioritizedTask) other;
+            return priority == task.priority && sequence == task.sequence;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * priority + (int) (sequence ^ (sequence >>> 32));
+        }
+
+        @Override
         public void run() {
             runner = Thread.currentThread();
             try {
