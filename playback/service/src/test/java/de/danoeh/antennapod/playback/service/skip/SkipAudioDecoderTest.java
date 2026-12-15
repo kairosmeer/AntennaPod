@@ -1,8 +1,11 @@
 package de.danoeh.antennapod.playback.service.skip;
 
+import android.media.AudioFormat;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -10,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -254,6 +258,83 @@ public class SkipAudioDecoderTest {
         assertThrows(IllegalStateException.class, () -> session.decode(0, 1_000));
         session.close();
         assertEquals(1, decoder.closeCount);
+    }
+
+    @Test
+    public void waveformAccumulatorMapsPcm16StereoAndSkipsPreroll() throws Exception {
+        SkipAudioDecoder.WaveformAccumulator accumulator =
+                new SkipAudioDecoder.WaveformAccumulator(1_000, 3_000, 4);
+        int sampleRate = 1_000;
+        int totalFrames = 2_500;
+        ByteBuffer buffer = ByteBuffer.allocate(totalFrames * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int frame = 0; frame < totalFrames; frame++) {
+            short left;
+            short right;
+            if (frame < 500) {
+                left = 30_000;
+                right = 30_000;
+            } else if (frame < 1_000) {
+                left = 16_384;
+                right = 16_384;
+            } else if (frame < 1_500) {
+                left = -8_192;
+                right = -8_192;
+            } else if (frame < 2_000) {
+                left = 24_576;
+                right = 0;
+            } else {
+                left = 0;
+                right = 0;
+            }
+            buffer.putShort(left);
+            buffer.putShort(right);
+        }
+
+        accumulator.append(buffer, 0, totalFrames * 4, AudioFormat.ENCODING_PCM_16BIT,
+                2, sampleRate, 0, 500_000);
+
+        assertTrue(accumulator.hasSamples());
+        assertTrue(accumulator.reachedEnd());
+        SkipWaveform waveform = accumulator.snapshot();
+        assertNotNull(waveform);
+        assertEquals(1_000, waveform.startMs);
+        assertEquals(3_000, waveform.endMs);
+        assertEquals(4, waveform.maximum.length);
+        assertEquals(0.5f, waveform.maximum[0], 0.001f);
+        assertEquals(0f, waveform.minimum[0], 0.001f);
+        assertEquals(-0.25f, waveform.minimum[1], 0.001f);
+        assertEquals(0.375f, waveform.maximum[2], 0.001f);
+        assertEquals(0f, waveform.maximum[3], 0.001f);
+    }
+
+    @Test
+    public void waveformAccumulatorEmitsProgressivePartialSnapshots() {
+        SkipAudioDecoder.WaveformAccumulator accumulator =
+                new SkipAudioDecoder.WaveformAccumulator(10_000, 30_000, 100);
+        float[] firstChunk = new float[2_000];
+        for (int index = 0; index < firstChunk.length; index++) {
+            firstChunk[index] = index % 2 == 0 ? 0.6f : -0.4f;
+        }
+        accumulator.appendPcm(firstChunk, 10_000_000, 1_000);
+
+        assertTrue(accumulator.shouldEmitProgress(500, 0, 0));
+        SkipWaveform partial = accumulator.snapshot();
+        assertNotNull(partial);
+        assertEquals(10_000, partial.startMs);
+        assertEquals(12_000, partial.endMs);
+        assertEquals(10, partial.maximum.length);
+        assertEquals(0.6f, partial.maximum[0], 0.001f);
+        assertEquals(-0.4f, partial.minimum[0], 0.001f);
+
+        assertFalse(accumulator.shouldEmitProgress(550, 500, accumulator.populatedCount()));
+    }
+
+    @Test
+    public void alignWaveformTimestampHandlesJitterAndForwardGaps() {
+        assertEquals(1_000_000, SkipAudioDecoder.alignWaveformTimestamp(-1, 1_000_000), 0);
+        assertEquals(1_000_000, SkipAudioDecoder.alignWaveformTimestamp(1_000_000, 1_001_500), 0);
+        assertEquals(1_000_000, SkipAudioDecoder.alignWaveformTimestamp(1_000_000, 995_000), 0);
+        assertEquals(1_010_000, SkipAudioDecoder.alignWaveformTimestamp(1_000_000, 1_010_000), 0);
     }
 
     private static void append(SkipAudioDecoder.PcmHistory history, int sourceRate,

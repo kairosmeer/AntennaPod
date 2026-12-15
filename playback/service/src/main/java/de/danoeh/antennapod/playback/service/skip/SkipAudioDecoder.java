@@ -6,6 +6,7 @@ import android.media.MediaCodec;
 import android.media.MediaDataSource;
 import android.media.MediaFormat;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.util.Log;
 import androidx.annotation.OptIn;
 import androidx.media3.common.util.UnstableApi;
@@ -70,6 +71,24 @@ final class SkipAudioDecoder {
                 new CodecDecoder(context, uri, fetchMissing, false, true, windowStartMs))) {
             return session.decode(startMs, endMs);
         }
+    }
+
+    static SkipWaveform decodeWaveform(Context context, Uri uri, long startMs, long endMs,
+                                       int pointCount, boolean fetchMissing,
+                                       WaveformProgressListener progressListener)
+            throws IOException, InterruptedException {
+        if (context == null || uri == null || pointCount <= 0 || pointCount > 4_096) {
+            throw new IllegalArgumentException("Invalid waveform decode request");
+        }
+        validateRange(startMs, endMs);
+        try (WaveformDecoder decoder = new WaveformDecoder(context, uri, startMs, endMs,
+                pointCount, fetchMissing, progressListener)) {
+            return decoder.decode();
+        }
+    }
+
+    interface WaveformProgressListener {
+        void onProgress(SkipWaveform waveform);
     }
 
     private static DecodedAudio decode(Context context, Uri uri, long startMs, long endMs,
@@ -901,6 +920,548 @@ final class SkipAudioDecoder {
                 throw new IOException("Invalid encoder padding: frames=" + paddingFrames
                         + " sampleRate=" + sampleRate + " channels=" + channels);
             }
+        }
+    }
+
+    static double alignWaveformTimestamp(double previousEndUs, double timeUs) {
+        if (previousEndUs < 0) {
+            return timeUs;
+        }
+        if (Math.abs(timeUs - previousEndUs) <= 2_000) {
+            return previousEndUs;
+        }
+        return Math.max(previousEndUs, timeUs);
+    }
+
+    private static final class WaveformDecoder implements AutoCloseable {
+        private static final String KEY_ENCODER_DELAY = "encoder-delay";
+        private static final String KEY_ENCODER_PADDING = "encoder-padding";
+        private static final String KEY_PCM_ENCODING = "pcm-encoding";
+
+        private final Uri uri;
+        private final long startMs;
+        private final long endMs;
+        private final boolean fetchMissing;
+        private final WaveformProgressListener progressListener;
+        private final WaveformAccumulator accumulator;
+        private final MediaExtractorCompat extractor;
+        private SkipStreamingSource.CachedMediaDataSource streamingSource;
+        private MediaCodec codec;
+        private boolean codecStarted;
+        private boolean inputEnded;
+        private boolean outputEnded;
+        private boolean cacheMissPending;
+        private int sampleRate;
+        private int channels;
+        private int encoding = AudioFormat.ENCODING_PCM_16BIT;
+        private int remainingEncoderDelayFrames;
+        private double encoderDelayUs;
+        private double previousEndUs = -1;
+        private long lastProgressMs;
+        private int lastProgressBuckets;
+        private int idleIterations;
+        private boolean closed;
+
+        WaveformDecoder(Context context, Uri uri, long startMs, long endMs, int pointCount,
+                        boolean fetchMissing, WaveformProgressListener progressListener)
+                throws IOException, InterruptedException {
+            this.uri = uri;
+            this.startMs = startMs;
+            this.endMs = endMs;
+            this.fetchMissing = fetchMissing;
+            this.progressListener = progressListener;
+            accumulator = new WaveformAccumulator(startMs, endMs, pointCount);
+            DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory();
+            extractorsFactory.setConstantBitrateSeekingEnabled(true);
+            extractorsFactory.setMp3ExtractorFlags(Mp3Extractor.FLAG_DISABLE_ID3_METADATA);
+            extractor = new MediaExtractorCompat(extractorsFactory, new DefaultDataSource.Factory(context));
+            try {
+                setDataSource(context);
+                int audioTrack = findAudioTrack(extractor);
+                if (audioTrack < 0) {
+                    throw new IOException("No audio track");
+                }
+                extractor.selectTrack(audioTrack);
+                MediaFormat inputFormat = extractor.getTrackFormat(audioTrack);
+                String mime = inputFormat.getString(MediaFormat.KEY_MIME);
+                if (mime == null) {
+                    throw new IOException("Audio MIME type is missing");
+                }
+                if (streamingSource != null) {
+                    streamingSource.throwIfInterrupted();
+                    streamingSource.acceptOptionalMp3TailProbe(mime);
+                    streamingSource.setDecoderPhase("extractor seek");
+                }
+                sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                validateFormat(sampleRate, channels);
+                int encoderDelayFrames = inputFormat.containsKey(KEY_ENCODER_DELAY)
+                        ? Math.max(0, inputFormat.getInteger(KEY_ENCODER_DELAY)) : 0;
+                encoderDelayUs = encoderDelayFrames * 1_000_000.0 / sampleRate;
+                inputFormat.setInteger(KEY_ENCODER_DELAY, 0);
+                inputFormat.setInteger(KEY_ENCODER_PADDING, 0);
+                codec = MediaCodec.createDecoderByType(mime);
+                codec.configure(inputFormat, null, null, 0);
+                codec.start();
+                codecStarted = true;
+                long seekStartMs = streamingSource != null && !fetchMissing
+                        ? startMs : Math.max(0, startMs - 250);
+                extractor.seekTo(seekStartMs * 1_000, MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC);
+                checkStreamingSource(false);
+                remainingEncoderDelayFrames = encoderDelayFramesAtStart(
+                        encoderDelayFrames, extractor.getSampleTime());
+                if (streamingSource != null) {
+                    streamingSource.throwIfCacheMiss();
+                    streamingSource.setDecoderPhase("sample reading");
+                }
+            } catch (IOException | RuntimeException error) {
+                close();
+                if (streamingSource != null) {
+                    streamingSource.throwIfUnavailable();
+                    streamingSource.throwIfCacheMiss();
+                }
+                throw error;
+            } catch (InterruptedException error) {
+                close();
+                throw error;
+            }
+        }
+
+        private void setDataSource(Context context) throws IOException {
+            if (SkipStreamingSource.isStreaming(uri)) {
+                streamingSource = SkipStreamingSource.openForWaveform(uri, fetchMissing);
+                streamingSource.bindToCurrentThread();
+                streamingSource.setDecoderPhase("extractor initialization");
+                extractor.setDataSource(new ExtractorMediaDataSource(streamingSource));
+                return;
+            }
+            if (uri.getScheme() == null || "file".equals(uri.getScheme())) {
+                extractor.setDataSource(uri.getPath());
+            } else {
+                extractor.setDataSource(context, uri, Collections.emptyMap());
+            }
+        }
+
+        SkipWaveform decode() throws IOException, InterruptedException {
+            if (streamingSource != null) {
+                streamingSource.bindToCurrentThread();
+            }
+            while (!outputEnded && !accumulator.reachedEnd()) {
+                checkInterrupted();
+                boolean queuedInput = queueInput();
+                boolean producedOutput = drainOutput();
+                if (producedOutput) {
+                    emitProgressIfReady();
+                }
+                if (producedOutput || queuedInput) {
+                    idleIterations = 0;
+                } else if (++idleIterations > MAX_IDLE_ITERATIONS) {
+                    throw new IOException("Audio decoder stalled");
+                }
+            }
+            if (accumulator.hasSamples()) {
+                return accumulator.snapshot();
+            }
+            checkStreamingSource(true);
+            throw new IOException("Audio decoder produced no samples in requested window");
+        }
+
+        private boolean queueInput() throws IOException, InterruptedException {
+            if (inputEnded) {
+                return false;
+            }
+            int inputIndex = codec.dequeueInputBuffer(CODEC_TIMEOUT_US);
+            if (inputIndex < 0) {
+                return false;
+            }
+            if (cacheMissPending) {
+                queueEndOfStream(inputIndex);
+                cacheMissPending = false;
+                return true;
+            }
+            ByteBuffer inputBuffer = codec.getInputBuffer(inputIndex);
+            if (inputBuffer == null) {
+                throw new IOException("Decoder input buffer unavailable");
+            }
+            inputBuffer.clear();
+            boolean inputQueued = false;
+            try {
+                int size = extractor.readSampleData(inputBuffer, 0);
+                checkStreamingSource(false);
+                long timeUs = extractor.getSampleTime();
+                if (streamingSource != null && !fetchMissing && streamingSource.isCacheMiss()) {
+                    if (size < 0 || timeUs < 0) {
+                        queueEndOfStream(inputIndex);
+                        return true;
+                    }
+                    cacheMissPending = true;
+                }
+                if (size < 0 || timeUs < 0 || timeUs > (endMs + 250) * 1_000L) {
+                    queueEndOfStream(inputIndex);
+                    return true;
+                }
+                codec.queueInputBuffer(inputIndex, 0, size, timeUs, 0);
+                inputQueued = true;
+                extractor.advance();
+                checkStreamingSource(false);
+                if (streamingSource != null && !fetchMissing && streamingSource.isCacheMiss()) {
+                    cacheMissPending = true;
+                }
+                return true;
+            } catch (IOException | RuntimeException error) {
+                if (canFinishPartially(error)) {
+                    if (inputQueued) {
+                        cacheMissPending = true;
+                    } else {
+                        queueEndOfStream(inputIndex);
+                    }
+                    return true;
+                }
+                throw error;
+            }
+        }
+
+        private boolean canFinishPartially(Exception error) {
+            if (streamingSource == null) {
+                return false;
+            }
+            if (!fetchMissing && streamingSource.isCacheMiss()) {
+                return true;
+            }
+            return fetchMissing && error instanceof SkipStreamingSource.UnavailableException
+                    && accumulator.hasSamples();
+        }
+
+        private void queueEndOfStream(int inputIndex) {
+            long timeUs = previousEndUs < 0 ? startMs * 1_000L : (long) previousEndUs;
+            codec.queueInputBuffer(inputIndex, 0, 0, timeUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            inputEnded = true;
+        }
+
+        private boolean drainOutput() throws IOException, InterruptedException {
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            int outputIndex = codec.dequeueOutputBuffer(info, CODEC_TIMEOUT_US);
+            if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                MediaFormat format = codec.getOutputFormat();
+                int outputSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                int outputChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                validateFormat(outputSampleRate, outputChannels);
+                sampleRate = outputSampleRate;
+                channels = outputChannels;
+                encoding = format.containsKey(KEY_PCM_ENCODING)
+                        ? format.getInteger(KEY_PCM_ENCODING) : AudioFormat.ENCODING_PCM_16BIT;
+                return true;
+            }
+            if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                return false;
+            }
+            if (outputIndex < 0) {
+                return true;
+            }
+            try {
+                ByteBuffer buffer = codec.getOutputBuffer(outputIndex);
+                if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    if (buffer == null) {
+                        throw new IOException("Decoder output buffer unavailable");
+                    }
+                    int frameBytes = bytesPerSample(encoding) * channels;
+                    if (info.size % frameBytes != 0) {
+                        throw new IOException("Invalid decoder PCM output");
+                    }
+                    int frames = info.size / frameBytes;
+                    int skippedFrames = Math.min(frames, remainingEncoderDelayFrames);
+                    remainingEncoderDelayFrames -= skippedFrames;
+                    double frameUs = 1_000_000.0 / sampleRate;
+                    double mappedTimeUs = outputTimeUs(
+                            info.presentationTimeUs, skippedFrames, sampleRate, encoderDelayUs);
+                    double timeUs = alignWaveformTimestamp(previousEndUs, mappedTimeUs);
+                    if (frames > skippedFrames) {
+                        accumulator.append(buffer, info.offset, info.size, encoding, channels,
+                                sampleRate, skippedFrames, timeUs);
+                        previousEndUs = timeUs + (frames - skippedFrames) * frameUs;
+                    }
+                }
+                outputEnded = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                return true;
+            } finally {
+                codec.releaseOutputBuffer(outputIndex, false);
+            }
+        }
+
+        private void emitProgressIfReady() {
+            if (progressListener == null) {
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (accumulator.shouldEmitProgress(now, lastProgressMs, lastProgressBuckets)) {
+                SkipWaveform partial = accumulator.snapshot();
+                if (partial != null) {
+                    lastProgressMs = now;
+                    lastProgressBuckets = accumulator.populatedCount();
+                    progressListener.onProgress(partial);
+                }
+            }
+        }
+
+        private void checkStreamingSource(boolean requireCache) throws IOException, InterruptedException {
+            if (streamingSource != null) {
+                streamingSource.throwIfInterrupted();
+                streamingSource.throwIfUnavailable();
+                if (fetchMissing || requireCache) {
+                    streamingSource.throwIfCacheMiss();
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                if (codec != null) {
+                    try {
+                        if (codecStarted) {
+                            codec.stop();
+                        }
+                    } finally {
+                        codec.release();
+                    }
+                }
+            } finally {
+                try {
+                    extractor.release();
+                } finally {
+                    if (streamingSource != null) {
+                        streamingSource.close();
+                    }
+                }
+            }
+        }
+    }
+
+    static final class WaveformAccumulator {
+        private static final long PROGRESS_INTERVAL_MS = 100;
+        private final long startMs;
+        private final long endMs;
+        private final double startUs;
+        private final double endUs;
+        private final double durationUs;
+        private final int pointCount;
+        private final float[] minimum;
+        private final float[] maximum;
+        private final boolean[] populated;
+        private int populatedBuckets;
+        private int highestBucket = -1;
+        private boolean reachedWindowEnd;
+
+        WaveformAccumulator(long startMs, long endMs, int pointCount) {
+            if (startMs < 0 || endMs <= startMs || pointCount <= 0) {
+                throw new IllegalArgumentException("Invalid waveform accumulator range");
+            }
+            this.startMs = startMs;
+            this.endMs = endMs;
+            startUs = startMs * 1_000.0;
+            endUs = endMs * 1_000.0;
+            durationUs = endUs - startUs;
+            this.pointCount = pointCount;
+            minimum = new float[pointCount];
+            maximum = new float[pointCount];
+            populated = new boolean[pointCount];
+        }
+
+        void append(ByteBuffer buffer, int offset, int size, int encoding, int channels,
+                    int sampleRate, int skippedFrames, double timeUs) throws IOException, InterruptedException {
+            int frameBytes = bytesPerSample(encoding) * channels;
+            int frames = size / frameBytes;
+            int usableFrames = frames - skippedFrames;
+            if (usableFrames <= 0) {
+                return;
+            }
+            double frameUs = 1_000_000.0 / sampleRate;
+            double bufferEndUs = timeUs + usableFrames * frameUs;
+            if (bufferEndUs <= startUs) {
+                return;
+            }
+            if (timeUs >= endUs) {
+                reachedWindowEnd = true;
+                return;
+            }
+            buffer.limit(offset + size);
+            buffer.position(offset + skippedFrames * frameBytes);
+            buffer.order(ByteOrder.LITTLE_ENDIAN);
+            int firstFrame = timeUs < startUs
+                    ? Math.min(usableFrames, (int) Math.floor((startUs - timeUs) / frameUs)) : 0;
+            if (firstFrame > 0) {
+                buffer.position(buffer.position() + firstFrame * frameBytes);
+            }
+            if (encoding == AudioFormat.ENCODING_PCM_16BIT) {
+                appendPcm16(buffer, channels, frameUs, timeUs, firstFrame, usableFrames);
+            } else {
+                appendGeneric(buffer, encoding, channels, frameUs, timeUs, firstFrame, usableFrames);
+            }
+            if (bufferEndUs >= endUs) {
+                reachedWindowEnd = true;
+            }
+        }
+
+        private void appendPcm16(ByteBuffer buffer, int channels, double frameUs,
+                                 double timeUs, int firstFrame, int usableFrames) throws InterruptedException {
+            int currentBucket = -1;
+            float bucketMin = 0;
+            float bucketMax = 0;
+            for (int frame = firstFrame; frame < usableFrames; frame++) {
+                if ((frame & 2047) == 0) {
+                    checkInterrupted();
+                }
+                double frameTimeUs = timeUs + frame * frameUs;
+                if (frameTimeUs < startUs) {
+                    buffer.position(buffer.position() + channels * 2);
+                    continue;
+                }
+                if (frameTimeUs >= endUs) {
+                    reachedWindowEnd = true;
+                    break;
+                }
+                int bucket = bucketFor(frameTimeUs);
+                float sample = readPcm16Mono(buffer, channels);
+                if (bucket != currentBucket) {
+                    if (currentBucket >= 0) {
+                        recordBucket(currentBucket, bucketMin, bucketMax);
+                    }
+                    currentBucket = bucket;
+                    bucketMin = Math.min(0, sample);
+                    bucketMax = Math.max(0, sample);
+                } else {
+                    bucketMin = Math.min(bucketMin, sample);
+                    bucketMax = Math.max(bucketMax, sample);
+                }
+            }
+            if (currentBucket >= 0) {
+                recordBucket(currentBucket, bucketMin, bucketMax);
+            }
+        }
+
+        private static float readPcm16Mono(ByteBuffer buffer, int channels) {
+            if (channels == 1) {
+                return buffer.getShort() / 32_768f;
+            }
+            if (channels == 2) {
+                return (buffer.getShort() + buffer.getShort()) / 65_536f;
+            }
+            float sum = 0;
+            for (int channel = 0; channel < channels; channel++) {
+                sum += buffer.getShort() / 32_768f;
+            }
+            return sum / channels;
+        }
+
+        private void appendGeneric(ByteBuffer buffer, int encoding, int channels, double frameUs,
+                                   double timeUs, int firstFrame, int usableFrames) throws InterruptedException {
+            for (int frame = firstFrame; frame < usableFrames; frame++) {
+                if ((frame & 1023) == 0) {
+                    checkInterrupted();
+                }
+                double frameTimeUs = timeUs + frame * frameUs;
+                if (frameTimeUs < startUs) {
+                    for (int channel = 0; channel < channels; channel++) {
+                        readSample(buffer, encoding);
+                    }
+                    continue;
+                }
+                if (frameTimeUs >= endUs) {
+                    reachedWindowEnd = true;
+                    break;
+                }
+                float sum = 0;
+                for (int channel = 0; channel < channels; channel++) {
+                    sum += readSample(buffer, encoding);
+                }
+                float sample = sum / channels;
+                recordBucket(bucketFor(frameTimeUs), Math.min(0, sample), Math.max(0, sample));
+            }
+        }
+
+        void appendPcm(float[] monoSamples, double startTimeUs, int sampleRate) {
+            double frameUs = 1_000_000.0 / sampleRate;
+            for (int index = 0; index < monoSamples.length; index++) {
+                double frameTimeUs = startTimeUs + index * frameUs;
+                if (frameTimeUs < startUs) {
+                    continue;
+                }
+                if (frameTimeUs >= endUs) {
+                    reachedWindowEnd = true;
+                    break;
+                }
+                float sample = monoSamples[index];
+                recordBucket(bucketFor(frameTimeUs), Math.min(0, sample), Math.max(0, sample));
+            }
+            if (startTimeUs + monoSamples.length * frameUs >= endUs) {
+                reachedWindowEnd = true;
+            }
+        }
+
+        private int bucketFor(double frameTimeUs) {
+            int bucket = (int) ((frameTimeUs - startUs) * pointCount / durationUs);
+            return Math.max(0, Math.min(pointCount - 1, bucket));
+        }
+
+        private void recordBucket(int bucket, float min, float max) {
+            if (!populated[bucket]) {
+                populated[bucket] = true;
+                populatedBuckets++;
+                minimum[bucket] = min;
+                maximum[bucket] = max;
+                if (bucket > highestBucket) {
+                    highestBucket = bucket;
+                }
+            } else {
+                minimum[bucket] = Math.min(minimum[bucket], min);
+                maximum[bucket] = Math.max(maximum[bucket], max);
+            }
+        }
+
+        boolean hasSamples() {
+            return populatedBuckets > 0;
+        }
+
+        boolean reachedEnd() {
+            return reachedWindowEnd;
+        }
+
+        int populatedCount() {
+            return populatedBuckets;
+        }
+
+        boolean shouldEmitProgress(long nowMs, long lastEmitMs, int lastEmitBuckets) {
+            if (!hasSamples() || highestBucket + 1 >= pointCount) {
+                return false;
+            }
+            int minStep = Math.max(1, pointCount / 20);
+            if (populatedBuckets - lastEmitBuckets < minStep) {
+                return false;
+            }
+            return lastEmitMs == 0 || nowMs - lastEmitMs >= PROGRESS_INTERVAL_MS;
+        }
+
+        SkipWaveform snapshot() {
+            if (!hasSamples()) {
+                return null;
+            }
+            int firstBucket = 0;
+            while (firstBucket <= highestBucket && !populated[firstBucket]) {
+                firstBucket++;
+            }
+            if (firstBucket > highestBucket) {
+                return null;
+            }
+            long sliceStart = startMs + (long) firstBucket * (endMs - startMs) / pointCount;
+            long sliceEnd = Math.max(sliceStart + 1,
+                    startMs + (long) (highestBucket + 1) * (endMs - startMs) / pointCount);
+            return new SkipWaveform(sliceStart, sliceEnd,
+                    Arrays.copyOfRange(minimum, firstBucket, highestBucket + 1),
+                    Arrays.copyOfRange(maximum, firstBucket, highestBucket + 1));
         }
     }
 }

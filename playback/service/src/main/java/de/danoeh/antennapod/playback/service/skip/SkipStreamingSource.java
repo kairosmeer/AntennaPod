@@ -34,6 +34,7 @@ public final class SkipStreamingSource {
     private static final int HTTP_SKIP_BUFFER_SIZE = 4096;
     private static final long CACHE_FRAGMENT_SIZE = 64 * 1024;
     private static final int MIN_FETCH_SIZE = 64 * 1024;
+    private static final int STREAMING_FETCH_SIZE = 512 * 1024;
     private static final Object LOCK = new Object();
     private static final String TAG = "SkipStreamingSource";
     private static final Map<Uri, Source> PLAYBACK_SOURCES = new HashMap<>();
@@ -113,16 +114,25 @@ public final class SkipStreamingSource {
     }
 
     public static MediaDataSource openForPlayback(Uri syntheticUri) throws UnavailableException {
-        return open(syntheticUri, true, Long.MAX_VALUE);
+        return open(syntheticUri, true, Long.MAX_VALUE, true);
     }
 
     static CachedMediaDataSource openForAnalysis(Uri syntheticUri) throws UnavailableException {
         debug("open analysis source=" + syntheticUri + " budget=" + ANALYSIS_FETCH_BYTES);
-        return open(syntheticUri, true, ANALYSIS_FETCH_BYTES);
+        return open(syntheticUri, true, ANALYSIS_FETCH_BYTES, false);
+    }
+
+    static CachedMediaDataSource openForWaveform(Uri syntheticUri, boolean fetchMissing) throws UnavailableException {
+        return open(syntheticUri, fetchMissing, MAX_FETCH_BYTES, fetchMissing);
     }
 
     private static CachedMediaDataSource open(Uri syntheticUri, boolean fetchMissing, long fetchBudget)
             throws UnavailableException {
+        return open(syntheticUri, fetchMissing, fetchBudget, false);
+    }
+
+    private static CachedMediaDataSource open(Uri syntheticUri, boolean fetchMissing, long fetchBudget,
+                                              boolean streamingFetch) throws UnavailableException {
         Source source;
         synchronized (LOCK) {
             source = SYNTHETIC_SOURCES.get(syntheticUri);
@@ -145,7 +155,8 @@ public final class SkipStreamingSource {
             debug("open missing upstream source=" + syntheticUri);
             throw new UnavailableException("Streaming source cannot fetch audio bytes");
         }
-        return new CachedMediaDataSource(source, size, fetchMissing, fetchBudget, Thread.currentThread());
+        return new CachedMediaDataSource(source, size, fetchMissing, fetchBudget, streamingFetch,
+                Thread.currentThread());
     }
 
     public static final class Registration {
@@ -179,6 +190,7 @@ public final class SkipStreamingSource {
         private final long size;
         private final boolean fetchMissing;
         private final long fetchBudget;
+        private final boolean streamingFetch;
         private volatile Thread requestingThread;
         private volatile UnavailableException failure;
         private volatile boolean failureIsTailCacheMiss;
@@ -193,14 +205,16 @@ public final class SkipStreamingSource {
         private volatile boolean closed;
         private CachedFile cachedFile;
         private CacheSpan cachedSpan;
+        private ActiveFetch activeFetch;
         private CachedFileOpener cachedFileOpener = DefaultCachedFile::new;
 
         private CachedMediaDataSource(Source source, long size, boolean fetchMissing, long fetchBudget,
-                                       Thread requestingThread) {
+                                       boolean streamingFetch, Thread requestingThread) {
             this.source = source;
             this.size = size;
             this.fetchMissing = fetchMissing;
             this.fetchBudget = fetchBudget;
+            this.streamingFetch = streamingFetch;
             this.requestingThread = requestingThread;
             source.add(this);
         }
@@ -264,13 +278,21 @@ public final class SkipStreamingSource {
         private synchronized int readSpan(long position, byte[] buffer, int offset, int readSize)
                 throws IOException {
             if (!source.available || closed) {
+                closeActiveFetch();
                 closeCachedFile();
                 throw unavailable("Streaming cache source is unavailable", null);
             }
             Thread owner = requestingThread;
             if (owner.isInterrupted()) {
                 interrupted = true;
+                closeActiveFetch();
                 throw new InterruptedIOException("Audio clip capture was interrupted");
+            }
+            if (activeFetch != null) {
+                if (activeFetch.matches(position)) {
+                    return readActiveFetch(position, buffer, offset, readSize);
+                }
+                closeActiveFetch();
             }
             if (canReuseCachedFile(position)) {
                 return readCachedFile(position, buffer, offset, readSize);
@@ -280,7 +302,9 @@ public final class SkipStreamingSource {
             try {
                 if (source.cache.getCachedLength(source.cacheKey, position, readSize) <= 0) {
                     if (fetchMissing) {
-                        return fetchSpan(position, buffer, offset, readSize);
+                        return streamingFetch
+                                ? openAndReadActiveFetch(position, buffer, offset, readSize)
+                                : fetchSpan(position, buffer, offset, readSize);
                     }
                     throw unavailableCacheMiss(position, readSize);
                 }
@@ -293,7 +317,9 @@ public final class SkipStreamingSource {
                     source.cache.releaseHoleSpan(span);
                 }
                 if (fetchMissing) {
-                    return fetchSpan(position, buffer, offset, readSize);
+                    return streamingFetch
+                            ? openAndReadActiveFetch(position, buffer, offset, readSize)
+                            : fetchSpan(position, buffer, offset, readSize);
                 }
                 throw unavailableCacheMiss(position, readSize);
             }
@@ -351,6 +377,137 @@ public final class SkipStreamingSource {
                 } catch (IOException ignored) {
                 }
             }
+        }
+
+        private synchronized void closeActiveFetch() {
+            ActiveFetch fetch = activeFetch;
+            activeFetch = null;
+            if (fetch != null) {
+                fetch.cancellation.stop();
+                fetchedBytes += fetch.upstream.takeTransferredBytes();
+                try {
+                    fetch.dataSource.close();
+                } catch (IOException expected) {
+                }
+            }
+        }
+
+        private int openAndReadActiveFetch(long position, byte[] buffer, int offset, int readSize)
+                throws IOException {
+            if (fetchedBytes >= fetchBudget) {
+                debug("fetch budget exhausted position=" + position + " requested=" + readSize
+                        + " transferred=" + fetchedBytes + " budget=" + fetchBudget);
+                throw unavailable("Audio clip fetch limit exceeded", null);
+            }
+            int targetFetchSize = "extractor initialization".equals(decoderPhase)
+                    ? MIN_FETCH_SIZE : STREAMING_FETCH_SIZE;
+            long probeLength = Math.min(Math.max(readSize, targetFetchSize), size - position);
+            long cachedLength;
+            try {
+                cachedLength = source.cache.getCachedLength(source.cacheKey, position, probeLength);
+            } catch (RuntimeException e) {
+                throw unavailable("Streaming cache is unavailable", e);
+            }
+            if (cachedLength > 0) {
+                return readSpan(position, buffer, offset, readSize);
+            }
+            if (cachedLength == 0) {
+                debug("fetch cache hole unavailable position=" + position + " requested=" + readSize);
+                throw unavailable("Requested audio bytes are unavailable", null);
+            }
+            int fetchSize = (int) Math.min(Math.min(Math.max(readSize, targetFetchSize),
+                    Math.min(-cachedLength, size - position)), fetchBudget - fetchedBytes);
+            BoundedUpstreamDataSource upstream = new BoundedUpstreamDataSource(
+                    source.upstreamFactory.createDataSource(), fetchBudget - fetchedBytes);
+            CacheDataSource dataSource = new CacheDataSource.Factory()
+                    .setCache(source.cache)
+                    .setCacheKeyFactory(dataSpec -> source.cacheKey)
+                    .setCacheWriteDataSinkFactory(new CacheDataSink.Factory()
+                            .setCache(source.cache)
+                            .setFragmentSize(CACHE_FRAGMENT_SIZE))
+                    .setUpstreamDataSourceFactory(() -> upstream)
+                    .createDataSource();
+            DataSpec dataSpec = new DataSpec.Builder()
+                    .setUri(source.playbackUri)
+                    .setPosition(position)
+                    .setLength(fetchSize)
+                    .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
+                    .build();
+            debug("stream fetch start position=" + position + " requested=" + fetchSize
+                    + " transferred=" + fetchedBytes + " budget=" + fetchBudget);
+            FetchCancellation cancellation = new FetchCancellation(upstream, requestingThread);
+            ActiveFetch fetch = new ActiveFetch(position, position + fetchSize, dataSource, upstream, cancellation);
+            activeFetch = fetch;
+            cancellation.start();
+            try {
+                cancellation.enterRead();
+                dataSource.open(dataSpec);
+                fetchedBytes += upstream.takeTransferredBytes();
+            } catch (IOException | RuntimeException e) {
+                throw handleActiveFetchFailure(fetch, position, fetchSize, e);
+            } finally {
+                cancellation.exitRead();
+            }
+            return readActiveFetch(position, buffer, offset, readSize);
+        }
+
+        private int readActiveFetch(long position, byte[] buffer, int offset, int readSize)
+                throws IOException {
+            ActiveFetch fetch = activeFetch;
+            int toRead = (int) Math.min(readSize, fetch.endPosition - position);
+            int read;
+            try {
+                fetch.cancellation.enterRead();
+                read = fetch.dataSource.read(buffer, offset, toRead);
+                fetchedBytes += fetch.upstream.takeTransferredBytes();
+            } catch (IOException | RuntimeException e) {
+                throw handleActiveFetchFailure(fetch, position, toRead, e);
+            } finally {
+                fetch.cancellation.exitRead();
+            }
+            if (fetch.upstream.isBudgetExceeded()) {
+                closeActiveFetch();
+                throw unavailable("Audio clip fetch limit exceeded", null);
+            }
+            if (!source.available || closed) {
+                closeActiveFetch();
+                throw unavailable("Streaming cache source is unavailable", null);
+            }
+            if (fetch.cancellation.owner.isInterrupted()) {
+                interrupted = true;
+                closeActiveFetch();
+                throw new InterruptedIOException("Audio clip capture was interrupted");
+            }
+            if (read <= 0) {
+                closeActiveFetch();
+                throw unavailable("Requested audio bytes are unavailable", null);
+            }
+            fetch.position += read;
+            if (fetch.position >= fetch.endPosition) {
+                closeActiveFetch();
+            }
+            return read;
+        }
+
+        private IOException handleActiveFetchFailure(ActiveFetch fetch, long position, int requested, Exception e) {
+            boolean budgetExceeded = fetch.upstream.isBudgetExceeded();
+            boolean cancelled = fetch.cancellation.isCancelled();
+            boolean wasInterrupted = fetch.cancellation.isInterrupted();
+            closeActiveFetch();
+            if (budgetExceeded) {
+                debug("stream fetch failed at budget position=" + position + " budget=" + fetchBudget, e);
+                return unavailable("Audio clip fetch limit exceeded", e);
+            }
+            if (cancelled) {
+                if (wasInterrupted) {
+                    interrupted = true;
+                    Thread.interrupted();
+                    return new InterruptedIOException("Audio clip capture was interrupted");
+                }
+                return unavailable("Streaming cache source is unavailable", e);
+            }
+            debug("stream fetch failed position=" + position + " requested=" + requested, e);
+            return unavailable("Unable to fetch audio bytes", e);
         }
 
         private int fetchSpan(long position, byte[] buffer, int offset, int readSize) throws IOException {
@@ -461,18 +618,44 @@ public final class SkipStreamingSource {
 
         @Override
         public void close() {
+            if (Thread.currentThread() == requestingThread) {
+                closeActiveFetch();
+            }
             closed = true;
+            closeActiveFetch();
             closeCachedFile();
             source.remove(this);
         }
 
         synchronized void invalidate() {
+            closeActiveFetch();
             closeCachedFile();
+        }
+
+        private static final class ActiveFetch {
+            long position;
+            final long endPosition;
+            final CacheDataSource dataSource;
+            final BoundedUpstreamDataSource upstream;
+            final FetchCancellation cancellation;
+
+            private ActiveFetch(long position, long endPosition, CacheDataSource dataSource,
+                                BoundedUpstreamDataSource upstream, FetchCancellation cancellation) {
+                this.position = position;
+                this.endPosition = endPosition;
+                this.dataSource = dataSource;
+                this.upstream = upstream;
+                this.cancellation = cancellation;
+            }
+
+            boolean matches(long requestedPosition) {
+                return requestedPosition == position && requestedPosition < endPosition;
+            }
         }
 
         private final class FetchCancellation implements Runnable {
             private final DataSource upstream;
-            private final Thread callbackThread;
+            private volatile Thread activeReadThread;
             private final Thread owner;
             private boolean stopped;
             private boolean cancelling;
@@ -483,7 +666,15 @@ public final class SkipStreamingSource {
             private FetchCancellation(DataSource upstream, Thread owner) {
                 this.upstream = upstream;
                 this.owner = owner;
-                callbackThread = Thread.currentThread();
+                activeReadThread = Thread.currentThread();
+            }
+
+            void enterRead() {
+                activeReadThread = Thread.currentThread();
+            }
+
+            void exitRead() {
+                activeReadThread = null;
             }
 
             void start() {
@@ -516,7 +707,10 @@ public final class SkipStreamingSource {
                             continue;
                         }
                     }
-                    callbackThread.interrupt();
+                    Thread target = activeReadThread;
+                    if (target != null) {
+                        target.interrupt();
+                    }
                     try {
                         upstream.close();
                     } catch (IOException ignored) {

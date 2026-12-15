@@ -10,12 +10,16 @@ final class SkipPriorityExecutor {
     private final AtomicLong sequence = new AtomicLong();
 
     SkipPriorityExecutor() {
+        this(2, "skip-audio-analysis");
+    }
+
+    SkipPriorityExecutor(int threadCount, String threadName) {
         ThreadFactory factory = runnable -> {
-            Thread thread = new Thread(runnable, "skip-audio-analysis");
+            Thread thread = new Thread(runnable, threadName);
             thread.setDaemon(true);
             return thread;
         };
-        for (int index = 0; index < 2; index++) {
+        for (int index = 0; index < threadCount; index++) {
             Thread worker = factory.newThread(this::run);
             worker.start();
         }

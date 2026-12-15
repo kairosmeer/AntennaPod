@@ -901,6 +901,263 @@ public class SkipStreamingSourceTest {
         assertEquals(0, sources.get());
     }
 
+    @Test
+    public void waveformStreamReusesSingleUpstreamAcrossSequentialReadsAndCaches() throws Exception {
+        byte[] upstream = new byte[256 * 1024];
+        for (int index = 0; index < upstream.length; index++) {
+            upstream[index] = (byte) (index & 0xff);
+        }
+        AtomicInteger sources = new AtomicInteger();
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/waveform.mp3"), () -> {
+                    sources.incrementAndGet();
+                    return new ByteArrayDataSource(upstream);
+                });
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), upstream.length));
+
+        try (SkipStreamingSource.CachedMediaDataSource source =
+                     SkipStreamingSource.openForWaveform(registration.uri, true)) {
+            source.setDecoderPhase("sample reading");
+            byte[] chunk = new byte[4096];
+            for (int pos = 0; pos < 192 * 1024; pos += chunk.length) {
+                assertEquals(chunk.length, source.readAt(pos, chunk, 0, chunk.length));
+                assertEquals((byte) (pos & 0xff), chunk[0]);
+            }
+            assertEquals(1, sources.get());
+        }
+        assertTrue(cache.isCached(registration.cacheKey, 0, 192 * 1024));
+    }
+
+    @Test
+    public void waveformStreamExtractorInitUsesSmallFetchSize() throws Exception {
+        byte[] upstream = new byte[256 * 1024];
+        List<Long> requestedLengths = Collections.synchronizedList(new ArrayList<>());
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/init.mp3"), () -> new RecordingLengthDataSource(upstream,
+                        requestedLengths));
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), upstream.length));
+
+        try (SkipStreamingSource.CachedMediaDataSource source =
+                     SkipStreamingSource.openForWaveform(registration.uri, true)) {
+            source.setDecoderPhase("extractor initialization");
+            assertEquals(16, source.readAt(0, new byte[16], 0, 16));
+            source.setDecoderPhase("sample reading");
+            assertEquals(16, source.readAt(128 * 1024, new byte[16], 0, 16));
+        }
+        assertEquals(2, requestedLengths.size());
+        assertEquals(64 * 1024L, requestedLengths.get(0).longValue());
+        assertEquals(128 * 1024L, requestedLengths.get(1).longValue());
+    }
+
+    @Test
+    public void waveformStreamStopsAtNextCachedSpan() throws Exception {
+        byte[] upstream = new byte[256 * 1024];
+        for (int index = 0; index < upstream.length; index++) {
+            upstream[index] = (byte) ((index * 3) & 0xff);
+        }
+        List<Long> requestedLengths = Collections.synchronizedList(new ArrayList<>());
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/gap.mp3"), () -> new RecordingLengthDataSource(upstream,
+                        requestedLengths));
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), upstream.length));
+        byte[] cachedTail = new byte[64 * 1024];
+        System.arraycopy(upstream, 64 * 1024, cachedTail, 0, cachedTail.length);
+        writeCache(registration.cacheKey, 64 * 1024, cachedTail);
+
+        try (SkipStreamingSource.CachedMediaDataSource source =
+                     SkipStreamingSource.openForWaveform(registration.uri, true)) {
+            source.setDecoderPhase("sample reading");
+            byte[] buf = new byte[8192];
+            for (int pos = 0; pos < 128 * 1024; pos += buf.length) {
+                assertEquals(buf.length, source.readAt(pos, buf, 0, buf.length));
+                assertEquals(upstream[pos], buf[0]);
+            }
+        }
+        assertEquals(1, requestedLengths.size());
+        assertEquals(64 * 1024L, requestedLengths.get(0).longValue());
+    }
+
+    @Test
+    public void waveformStreamInterruptClosesInFlightUpstream() throws Exception {
+        BlockingDataSource upstream = new BlockingDataSource();
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/waveform-interrupt.mp3"), () -> upstream);
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), 65_536));
+        SkipStreamingSource.CachedMediaDataSource source =
+                SkipStreamingSource.openForWaveform(registration.uri, true);
+        source.setDecoderPhase("sample reading");
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread reader = new Thread(() -> {
+            try {
+                source.readAt(0, new byte[64], 0, 64);
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        reader.start();
+        try {
+            assertTrue(upstream.opened.await(1, TimeUnit.SECONDS));
+            reader.interrupt();
+            reader.join(1_000);
+            assertFalse(reader.isAlive());
+            assertTrue(upstream.closed.get());
+            assertTrue(failure.get() instanceof InterruptedIOException);
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
+    public void waveformStreamCloseFromOtherThreadBetweenReadsDoesNotInterruptReader() throws Exception {
+        byte[] upstreamBytes = new byte[128 * 1024];
+        AtomicBoolean upstreamClosed = new AtomicBoolean();
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/waveform-idle-close.mp3"), () -> new DataSource() {
+                    private final ByteArrayDataSource delegate = new ByteArrayDataSource(upstreamBytes);
+
+                    @Override
+                    public void addTransferListener(TransferListener transferListener) {
+                        delegate.addTransferListener(transferListener);
+                    }
+
+                    @Override
+                    public long open(DataSpec dataSpec) throws IOException {
+                        return delegate.open(dataSpec);
+                    }
+
+                    @Override
+                    public int read(byte[] buffer, int offset, int length) {
+                        return delegate.read(buffer, offset, length);
+                    }
+
+                    @Override
+                    public Uri getUri() {
+                        return delegate.getUri();
+                    }
+
+                    @Override
+                    public Map<String, List<String>> getResponseHeaders() {
+                        return delegate.getResponseHeaders();
+                    }
+
+                    @Override
+                    public void close() {
+                        upstreamClosed.set(true);
+                        delegate.close();
+                    }
+                });
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), upstreamBytes.length));
+
+        SkipStreamingSource.CachedMediaDataSource source =
+                SkipStreamingSource.openForWaveform(registration.uri, true);
+        source.setDecoderPhase("sample reading");
+        assertEquals(64, source.readAt(0, new byte[64], 0, 64));
+
+        Thread closer = new Thread(source::close);
+        closer.start();
+        closer.join(1_000);
+
+        assertFalse(closer.isAlive());
+        assertTrue(upstreamClosed.get());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    public void waveformStreamRangeRejectionFailsCleanly() throws Exception {
+        SkipStreamingSource.Registration registration = SkipStreamingSource.register(cache,
+                Uri.parse("https://example.com/no-range.mp3"), () -> new DataSource() {
+                    @Override
+                    public void addTransferListener(TransferListener transferListener) {
+                    }
+
+                    @Override
+                    public long open(DataSpec dataSpec) throws IOException {
+                        if (dataSpec.position > 0) {
+                            throw new IOException("HTTP server does not support range requests");
+                        }
+                        return 0;
+                    }
+
+                    @Override
+                    public int read(byte[] buffer, int offset, int length) {
+                        return -1;
+                    }
+
+                    @Override
+                    public Uri getUri() {
+                        return Uri.parse("https://example.com/no-range.mp3");
+                    }
+
+                    @Override
+                    public Map<String, List<String>> getResponseHeaders() {
+                        return Collections.emptyMap();
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                });
+        cache.applyContentMetadataMutations(registration.cacheKey,
+                ContentMetadataMutations.setContentLength(new ContentMetadataMutations(), 128 * 1024));
+
+        try (SkipStreamingSource.CachedMediaDataSource source =
+                     SkipStreamingSource.openForWaveform(registration.uri, true)) {
+            source.setDecoderPhase("sample reading");
+            try {
+                source.readAt(64 * 1024, new byte[64], 0, 64);
+                fail("Expected range failure");
+            } catch (SkipStreamingSource.UnavailableException expected) {
+                assertEquals("Unable to fetch audio bytes", expected.getMessage());
+            }
+        }
+    }
+
+    private static final class RecordingLengthDataSource implements DataSource {
+        private final ByteArrayDataSource delegate;
+        private final List<Long> requestedLengths;
+
+        private RecordingLengthDataSource(byte[] data, List<Long> requestedLengths) {
+            delegate = new ByteArrayDataSource(data);
+            this.requestedLengths = requestedLengths;
+        }
+
+        @Override
+        public void addTransferListener(TransferListener transferListener) {
+            delegate.addTransferListener(transferListener);
+        }
+
+        @Override
+        public long open(DataSpec dataSpec) throws IOException {
+            requestedLengths.add(dataSpec.length);
+            return delegate.open(dataSpec);
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) {
+            return delegate.read(buffer, offset, length);
+        }
+
+        @Override
+        public Uri getUri() {
+            return delegate.getUri();
+        }
+
+        @Override
+        public Map<String, List<String>> getResponseHeaders() {
+            return delegate.getResponseHeaders();
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+    }
+
     private void writeCache(String key, byte[] data) throws Exception {
         writeCache(key, 0, data);
     }

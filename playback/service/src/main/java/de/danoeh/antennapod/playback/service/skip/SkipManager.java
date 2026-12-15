@@ -32,6 +32,7 @@ public final class SkipManager {
     private final SkipRuleStore ruleStore;
     private final SkipAnalysisCache analysisCache;
     private final SkipPriorityExecutor executor = new SkipPriorityExecutor();
+    private final SkipPriorityExecutor interactiveExecutor = new SkipPriorityExecutor(2, "skip-audio-interactive");
     private final Map<String, SkipAnalysisSnapshot> snapshots = new HashMap<>();
     private final Map<String, List<SkipAnalysisCallback>> observers = new HashMap<>();
     private final Map<String, AnalysisJob> jobs = new HashMap<>();
@@ -389,9 +390,11 @@ public final class SkipManager {
             throw new IllegalArgumentException("Invalid sample request");
         }
         validateAudioSource(audioUri);
-        return executor.execute(SkipPriority.CURRENT_PLAYBACK, () -> {
+        boolean streaming = SkipStreamingSource.isStreaming(audioUri);
+        return interactiveExecutor.execute(SkipPriority.CURRENT_PLAYBACK, () -> {
             try {
-                SkipAudioDecoder.DecodedAudio decoded = SkipAudioDecoder.decode(context, audioUri, startMs, endMs);
+                SkipAudioDecoder.DecodedAudio decoded = SkipAudioDecoder.decode(
+                        context, audioUri, startMs, endMs, streaming);
                 if (!decoded.complete || decoded.startMs > startMs
                         || decoded.durationMs < endMs - startMs - 1) {
                     throw new IOException("The complete sample range could not be decoded");
@@ -427,31 +430,28 @@ public final class SkipManager {
 
     public SkipTask extractWaveform(Uri audioUri, long startMs, long endMs, int pointCount,
                                     SkipWaveformCallback callback) {
-        validateRange(startMs, endMs);
+        return extractWaveform(audioUri, startMs, endMs, -1, pointCount, callback);
+    }
+
+    public SkipTask extractWaveform(Uri audioUri, long startMs, long endMs, long focusMs, int pointCount,
+                                    SkipWaveformCallback callback) {
+        validateWaveformRange(startMs, endMs);
         if (audioUri == null || pointCount <= 0 || pointCount > 4_096 || callback == null) {
             throw new IllegalArgumentException("Invalid waveform request");
         }
         validateAudioSource(audioUri);
-        return executor.execute(SkipPriority.CURRENT_PLAYBACK, () -> {
-            try {
-                SkipAudioDecoder.DecodedAudio decoded = SkipAudioDecoder.decode(context, audioUri, startMs, endMs);
-                float[] minimum = new float[pointCount];
-                float[] maximum = new float[pointCount];
-                for (int point = 0; point < pointCount; point++) {
-                    int from = (int) ((long) point * decoded.samples.length / pointCount);
-                    int to = (int) ((long) (point + 1) * decoded.samples.length / pointCount);
-                    float min = 0;
-                    float max = 0;
-                    for (int index = from; index < to; index++) {
-                        min = Math.min(min, decoded.samples[index]);
-                        max = Math.max(max, decoded.samples[index]);
-                    }
-                    minimum[point] = min;
-                    maximum[point] = max;
-                }
+        boolean streaming = SkipStreamingSource.isStreaming(audioUri);
+        return interactiveExecutor.execute(SkipPriority.CURRENT_PLAYBACK, () -> {
+            SkipAudioDecoder.WaveformProgressListener progress = partial -> {
                 if (!Thread.currentThread().isInterrupted()) {
-                    callback.onSuccess(new SkipWaveform(decoded.startMs, decoded.startMs + decoded.durationMs,
-                            minimum, maximum));
+                    callback.onProgress(partial);
+                }
+            };
+            try {
+                SkipWaveform waveform = decodeWaveformWithFallback(
+                        audioUri, startMs, endMs, focusMs, pointCount, streaming, progress);
+                if (!Thread.currentThread().isInterrupted()) {
+                    callback.onSuccess(waveform);
                 }
             } catch (Exception error) {
                 if (!Thread.currentThread().isInterrupted() && !(error instanceof InterruptedException)) {
@@ -459,6 +459,28 @@ public final class SkipManager {
                 }
             }
         });
+    }
+
+    private SkipWaveform decodeWaveformWithFallback(Uri audioUri, long startMs, long endMs, long focusMs,
+                                                    int pointCount, boolean streaming,
+                                                    SkipAudioDecoder.WaveformProgressListener progress)
+            throws IOException, InterruptedException {
+        try {
+            return SkipAudioDecoder.decodeWaveform(
+                    context, audioUri, startMs, endMs, pointCount, streaming, progress);
+        } catch (SkipStreamingSource.UnavailableException primaryError) {
+            if (!streaming || focusMs <= startMs || focusMs >= endMs) {
+                throw primaryError;
+            }
+            int focusPoints = Math.max(1,
+                    (int) Math.round((double) pointCount * (endMs - focusMs) / (endMs - startMs)));
+            try {
+                return SkipAudioDecoder.decodeWaveform(
+                        context, audioUri, focusMs, endMs, focusPoints, false, progress);
+            } catch (IOException fallbackError) {
+                throw primaryError;
+            }
+        }
     }
 
     public SkipTask testRule(SkipRule rule, Uri audioUri, long durationMs, SkipAnalysisCallback callback) {
@@ -1426,6 +1448,13 @@ public final class SkipManager {
         if (startMs < 0 || endMs > Long.MAX_VALUE / 1_000 || endMs <= startMs
                 || endMs - startMs < 500 || endMs - startMs > 30_000) {
             throw new IllegalArgumentException("Audio range must be between 500ms and 30s");
+        }
+    }
+
+    private static void validateWaveformRange(long startMs, long endMs) {
+        if (startMs < 0 || endMs > Long.MAX_VALUE / 1_000 || endMs <= startMs
+                || endMs - startMs < 100 || endMs - startMs > 90_000) {
+            throw new IllegalArgumentException("Waveform range must be between 100ms and 90s");
         }
     }
 

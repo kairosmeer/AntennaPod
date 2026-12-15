@@ -76,6 +76,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     private static final String STATE_LAST = "last";
     private static final String STATE_USE_START_AS_END = "useStartAsEnd";
     private static final String STATE_SAMPLES = "samples";
+    private static final String STATE_EXISTING_RULE = "existingRule";
 
     private final CompositeDisposable disposables = new CompositeDisposable();
     private SkipManager skipManager;
@@ -83,6 +84,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     private List<SkipRule> rules = Collections.emptyList();
     private SkipRule draft;
     private boolean editorVisible;
+    private boolean editingExistingRule;
     private EditText nameInput;
     private Spinner typeInput;
     private MaterialSwitch enabledInput;
@@ -98,8 +100,11 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     private View missingDurationLayout;
     private View durationSettingsView;
     private View searchSettingsView;
-    private Button durationSettingsButton;
-    private Button searchSettingsButton;
+    private View advancedCard;
+    private View durationSettingsButton;
+    private View searchSettingsButton;
+    private TextView durationSummary;
+    private TextView searchSummary;
     private Button addStartSample;
     private Button addEndSample;
     private EditText missingDurationInput;
@@ -120,6 +125,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     private List<SampleEditorView.EpisodeInfo> testEpisodes = Collections.emptyList();
     private boolean sampleVisible;
     private boolean playerOrigin;
+    private boolean initialSampleFlow;
     private SampleEditorView sampleEditorView;
 
     @Override
@@ -131,22 +137,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (!editorVisible) {
-                    finish();
-                } else if (sampleVisible) {
-                    if (playerOrigin) {
-                        finish();
-                    } else {
-                        sampleVisible = false;
-                        showEditor();
-                    }
-                } else {
-                    if (playerOrigin) {
-                        finish();
-                    } else {
-                        showRules();
-                    }
-                }
+                navigateBack();
             }
         });
         if (feedId < 0) {
@@ -154,14 +145,17 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
             return;
         }
         if (state != null && "editor".equals(state.getString(STATE_SCREEN))) {
+            editingExistingRule = state.getBoolean(STATE_EXISTING_RULE, false);
             draft = ruleFromState(state);
             showEditor();
         } else if (playerOrigin) {
+            editingExistingRule = false;
             draft = new SkipRule(UUID.randomUUID().toString(), "", true,
                     SkipRule.Type.BETWEEN, 10_000, 120_000,
                     SkipRule.MissingEndBehavior.UNTOUCHED, 0, 0, 0, 0,
                     Collections.emptyList());
             showEditor();
+            initialSampleFlow = true;
             openSampleEditor(SkipMarker.START, -1);
         } else {
             showRules();
@@ -182,6 +176,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
             draft = readDraftForState();
         }
         outState.putString(STATE_SCREEN, "editor");
+        outState.putBoolean(STATE_EXISTING_RULE, editingExistingRule);
         outState.putString(STATE_RULE_ID, draft.id);
         outState.putString(STATE_NAME, draft.name);
         outState.putString(STATE_TYPE, draft.type.name());
@@ -232,23 +227,30 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
 
     @Override
     public boolean onSupportNavigateUp() {
-        if (editorVisible) {
-            if (sampleVisible) {
-                if (playerOrigin) {
-                    finish();
-                } else {
-                    sampleVisible = false;
-                    showEditor();
-                }
-            } else if (playerOrigin) {
-                finish();
-            } else {
-                showRules();
-            }
-        } else {
-            finish();
-        }
+        navigateBack();
         return true;
+    }
+
+    private void navigateBack() {
+        if (!editorVisible) {
+            finish();
+        } else if (sampleVisible) {
+            closeSampleEditor();
+        } else if (playerOrigin) {
+            finish();
+        } else {
+            showRules();
+        }
+    }
+
+    private void closeSampleEditor() {
+        if (initialSampleFlow && draft != null && draft.samples.isEmpty()) {
+            finish();
+            return;
+        }
+        initialSampleFlow = false;
+        sampleVisible = false;
+        showEditor();
     }
 
     private void showRules() {
@@ -269,6 +271,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         View root = getLayoutInflater().inflate(R.layout.audio_skip_rules, null);
         View add = root.findViewById(R.id.audioSkipAddRule);
         add.setOnClickListener(view -> {
+            editingExistingRule = false;
             draft = new SkipRule(UUID.randomUUID().toString(), "", true,
                     SkipRule.Type.BETWEEN, 10_000, 120_000,
                     SkipRule.MissingEndBehavior.UNTOUCHED, 0, 0, 0, 0,
@@ -312,7 +315,6 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         toggle.setChecked(rule.enabled);
         toggle.setOnCheckedChangeListener((button, checked) ->
                 saveRule(rule.withEnabled(checked), () -> loadRules(list)));
-        row.findViewById(R.id.audioSkipEditRule).setOnClickListener(view -> editRule(rule));
         row.setOnClickListener(view -> editRule(rule));
         row.findViewById(R.id.audioSkipDeleteRule).setOnClickListener(view -> new MaterialAlertDialogBuilder(this)
                 .setMessage(R.string.audio_skip_delete_confirm)
@@ -323,6 +325,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     }
 
     private void editRule(SkipRule rule) {
+        editingExistingRule = true;
         draft = rule;
         showEditor();
     }
@@ -330,8 +333,9 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     private void showEditor() {
         editorVisible = true;
         sampleVisible = false;
+        initialSampleFlow = false;
         sampleEditorView = null;
-        setTitle(R.string.audio_skip_edit_rule);
+        setTitle(editingExistingRule ? R.string.audio_skip_edit_rule : R.string.audio_skip_new_rule);
         if (getSupportActionBar() != null) {
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
         }
@@ -392,8 +396,11 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
                 view -> openSampleEditor(SkipMarker.START, -1));
         addEndSample.setOnClickListener(
                 view -> openSampleEditor(SkipMarker.END, -1));
+        advancedCard = root.findViewById(R.id.audioSkipAdvancedCard);
         durationSettingsButton = root.findViewById(R.id.audioSkipDurationSettingsButton);
         searchSettingsButton = root.findViewById(R.id.audioSkipSearchSettingsButton);
+        durationSummary = root.findViewById(R.id.audioSkipDurationSummary);
+        searchSummary = root.findViewById(R.id.audioSkipSearchSummary);
         durationSettingsButton.setOnClickListener(view -> showDurationSettingsDialog());
         searchSettingsButton.setOnClickListener(view -> showSearchSettingsDialog());
         validation = root.findViewById(R.id.audioSkipValidation);
@@ -409,6 +416,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         root.findViewById(R.id.audioSkipSaveRule).setOnClickListener(view -> saveEditor());
         setContentView(root);
         updateTypeVisibility(typeInput.getSelectedItemPosition());
+        updateAdvancedSummaries();
         updateSamples();
     }
 
@@ -418,7 +426,6 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         }
         boolean between = position == SkipRule.Type.BETWEEN.ordinal();
         boolean finish = position == SkipRule.Type.FINISH.ordinal();
-        boolean useStartAsEnd = between && useStartAsEndInput != null && useStartAsEndInput.isChecked();
         durationsSection.setVisibility(finish ? View.GONE : View.VISIBLE);
         minLayout.setVisibility(between ? View.VISIBLE : View.GONE);
         maxLayout.setVisibility(between ? View.VISIBLE : View.GONE);
@@ -429,27 +436,94 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         useStartAsEndInput.setVisibility(between ? View.VISIBLE : View.GONE);
         addStartSample.setText(finish ? R.string.audio_skip_add_episode_end_marker
                 : R.string.audio_skip_add_start_sample);
-        addEndSample.setVisibility(between && !useStartAsEnd ? View.VISIBLE : View.GONE);
+        boolean useStartAsEnd = between && useStartAsEndInput.isChecked();
+        boolean showEndSample = between && !useStartAsEnd;
+        addEndSample.setVisibility(showEndSample ? View.VISIBLE : View.GONE);
+        if (advancedCard != null) {
+            advancedCard.setVisibility(finish ? View.GONE : View.VISIBLE);
+        }
         durationSettingsButton.setVisibility(finish ? View.GONE : View.VISIBLE);
         searchSettingsButton.setVisibility(finish ? View.GONE : View.VISIBLE);
         LinearLayout.LayoutParams startParams = (LinearLayout.LayoutParams) addStartSample.getLayoutParams();
-        startParams.width = finish ? -1 : 0;
-        startParams.weight = finish ? 0 : 1;
-        startParams.setMargins(0, 0, finish ? 0 : dp(4), 0);
+        startParams.width = showEndSample ? 0 : ViewGroup.LayoutParams.MATCH_PARENT;
+        startParams.weight = showEndSample ? 1 : 0;
+        startParams.setMarginEnd(showEndSample ? dp(6) : 0);
         addStartSample.setLayoutParams(startParams);
         missingInput.setOnItemSelectedListener(new SimpleItemSelectedListener(value ->
                 missingDurationLayout.setVisibility(between && value == 1 ? View.VISIBLE : View.GONE)));
+        updateAdvancedSummaries();
+    }
+
+    private void updateAdvancedSummaries() {
+        if (durationSummary == null || searchSummary == null || typeInput == null) {
+            return;
+        }
+        int position = typeInput.getSelectedItemPosition();
+        if (position == SkipRule.Type.BETWEEN.ordinal()) {
+            long min = parseDuration(minInput.getText().toString());
+            long max = parseDuration(maxInput.getText().toString());
+            String range = (min >= 0 ? SkipSelectionMath.formatShortTime(min) : minInput.getText().toString())
+                    + " - "
+                    + (max >= 0 ? SkipSelectionMath.formatShortTime(max) : maxInput.getText().toString());
+            if (missingInput.getSelectedItemPosition() == 1) {
+                long fallback = parseDuration(missingDurationInput.getText().toString());
+                String fallbackText = fallback >= 0 ? SkipSelectionMath.formatShortTime(fallback)
+                        : missingDurationInput.getText().toString();
+                durationSummary.setText(range + " · " + fallbackText);
+            } else {
+                durationSummary.setText(range);
+            }
+        } else if (position == SkipRule.Type.FIXED.ordinal()) {
+            long fixed = parseDuration(fixedInput.getText().toString());
+            durationSummary.setText(fixed >= 0
+                    ? SkipSelectionMath.formatShortTime(fixed) : fixedInput.getText().toString());
+        }
+        long first = parseDuration(firstInput.getText().toString());
+        long last = parseDuration(lastInput.getText().toString());
+        if (first <= 0 && last <= 0) {
+            searchSummary.setText(R.string.audio_skip_search_unlimited);
+        } else {
+            StringBuilder builder = new StringBuilder();
+            if (first > 0) {
+                builder.append(getString(R.string.audio_skip_first_region))
+                        .append(' ')
+                        .append(SkipSelectionMath.formatShortTime(first));
+            }
+            if (last > 0) {
+                if (builder.length() > 0) {
+                    builder.append(" · ");
+                }
+                builder.append(getString(R.string.audio_skip_last_region))
+                        .append(' ')
+                        .append(SkipSelectionMath.formatShortTime(last));
+            }
+            searchSummary.setText(builder.toString());
+        }
     }
 
     private void showDurationSettingsDialog() {
         if (durationSettingsView.getParent() instanceof ViewGroup) {
             ((ViewGroup) durationSettingsView.getParent()).removeView(durationSettingsView);
         }
+        String savedMin = minInput.getText().toString();
+        String savedMax = maxInput.getText().toString();
+        String savedFixed = fixedInput.getText().toString();
+        int savedMissing = missingInput.getSelectedItemPosition();
+        String savedMissingDuration = missingDurationInput.getText().toString();
+        Runnable restore = () -> {
+            minInput.setText(savedMin);
+            maxInput.setText(savedMax);
+            fixedInput.setText(savedFixed);
+            missingInput.setSelection(savedMissing);
+            missingDurationInput.setText(savedMissingDuration);
+            updateTypeVisibility(typeInput.getSelectedItemPosition());
+        };
         new MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.audio_skip_duration_settings)
                 .setView(durationSettingsView)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, null)
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> restore.run())
+                .setOnCancelListener(dialog -> restore.run())
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> updateAdvancedSummaries())
                 .show();
     }
 
@@ -457,11 +531,18 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         if (searchSettingsView.getParent() instanceof ViewGroup) {
             ((ViewGroup) searchSettingsView.getParent()).removeView(searchSettingsView);
         }
+        String savedFirst = firstInput.getText().toString();
+        String savedLast = lastInput.getText().toString();
+        Runnable restore = () -> {
+            firstInput.setText(savedFirst);
+            lastInput.setText(savedLast);
+        };
         new MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.audio_skip_search_settings)
                 .setView(searchSettingsView)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, null)
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> restore.run())
+                .setOnCancelListener(dialog -> restore.run())
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> updateAdvancedSummaries())
                 .show();
     }
 
@@ -478,7 +559,9 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
             }
         }
         if (!hasVisibleSample) {
-            sampleContainer.addView(text(R.string.audio_skip_no_samples), matchWrap());
+            TextView empty = text(R.string.audio_skip_no_samples);
+            empty.setTextColor(MaterialColors.getColor(empty, R.attr.colorOnSurfaceVariant));
+            sampleContainer.addView(empty, matchWrap());
         }
         for (int index = 0; index < draft.samples.size(); index++) {
             SkipSample sample = draft.samples.get(index);
@@ -492,7 +575,13 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
                     : sample.marker == SkipMarker.START ? R.string.audio_skip_sample_start
                     : R.string.audio_skip_sample_end);
             TextView duration = row.findViewById(R.id.audioSkipSampleDuration);
-            duration.setText(formatTime(sample.durationMs));
+            String durationText = SkipSelectionMath.formatCompactDuration(sample.durationMs);
+            if (sample.sourcePositionMs >= 0) {
+                duration.setText(durationText + " · " + getString(R.string.audio_skip_sample_at_position,
+                        SkipSelectionMath.formatShortTime(sample.sourcePositionMs)));
+            } else {
+                duration.setText(durationText);
+            }
             int sampleIndex = index;
             row.findViewById(R.id.audioSkipReplaceSample).setOnClickListener(
                     view -> openSampleEditor(sample.marker, sampleIndex));
@@ -520,7 +609,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
 
     private SkipRule readDraft(boolean showValidation, boolean requireSamples) {
         String name = nameInput.getText().toString().trim();
-        if (name.isEmpty() && (requireSamples || !playerOrigin)) {
+        if (name.isEmpty() && requireSamples) {
             return invalid(R.string.audio_skip_validation_name, showValidation);
         }
         SkipRule.Type type = SkipRule.Type.values()[typeInput.getSelectedItemPosition()];
@@ -642,21 +731,19 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
                         samples.add(result.sample);
                     }
                     this.draft = this.draft.withSamples(samples);
+                    initialSampleFlow = false;
                     showEditor();
-                }, () -> {
-                    if (playerOrigin) {
-                        finish();
-                    } else {
-                        showEditor();
-                    }
-                });
+                }, this::closeSampleEditor);
         sampleEditorView = view;
         sampleVisible = true;
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.addView(view);
         setContentView(scroll);
-        setTitle(R.string.audio_skip_sample_editor);
+        setTitle(draft.type == SkipRule.Type.FINISH && marker == SkipMarker.START
+                ? R.string.audio_skip_sample_episode_end
+                : marker == SkipMarker.START ? R.string.audio_skip_sample_start
+                : R.string.audio_skip_sample_end);
     }
 
     private void testRule() {
