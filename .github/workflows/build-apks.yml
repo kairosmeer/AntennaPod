@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: "build-apks-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   build-debug-apk:
     name: Build Debug APK
@@ -148,3 +152,85 @@ jobs:
       - name: Clean up temporary release keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.keystore"
+
+  publish-release:
+    name: Publish Rolling Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [build-debug-apk, build-production-apk]
+    if: github.ref == 'refs/heads/feature/audio-skip-rules'
+    permissions:
+      contents: write
+    steps:
+      - name: Download Production APK
+        uses: actions/download-artifact@v4
+        with:
+          name: app-play-release.apk
+          path: dist/release
+
+      - name: Download Debug APK
+        uses: actions/download-artifact@v4
+        with:
+          name: app-play-debug.apk
+          path: dist/debug
+
+      - name: Verify APKs and generate release notes
+        run: |
+          set -euo pipefail
+          RELEASE_APK="dist/release/app-play-release.apk"
+          DEBUG_APK="dist/debug/app-play-debug.apk"
+          for apk in "$RELEASE_APK" "$DEBUG_APK"; do
+            if [ ! -s "$apk" ]; then
+              echo "::error::Expected non-empty APK at ${apk}"
+              exit 1
+            fi
+          done
+          RELEASE_SHA256="$(sha256sum "$RELEASE_APK" | awk '{print $1}')"
+          DEBUG_SHA256="$(sha256sum "$DEBUG_APK" | awk '{print $1}')"
+          BUILD_DATE_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            printf 'Automated rolling build from `%s`.\n\n' "${GITHUB_REF_NAME}"
+            printf -- '- **Branch:** `%s`\n' "${GITHUB_REF_NAME}"
+            printf -- '- **Commit:** `%s`\n' "${GITHUB_SHA}"
+            printf -- '- **Build Date:** %s\n' "${BUILD_DATE_UTC}"
+            printf -- '- **Workflow Run:** [View workflow run](%s)\n\n' "${RUN_URL}"
+            printf '### APKs\n\n'
+            printf '| File | Package ID | SHA-256 |\n'
+            printf '| --- | --- | --- |\n'
+            printf '| `app-play-release.apk` | `de.danoeh.antennapod.kairosmeer` | `%s` |\n' "${RELEASE_SHA256}"
+            printf '| `app-play-debug.apk` | `de.danoeh.antennapod.debug` | `%s` |\n' "${DEBUG_SHA256}"
+          } > release-notes.md
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view latest >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+              -f sha="${GITHUB_SHA}" \
+              -F force=true
+            gh release upload latest \
+              dist/release/app-play-release.apk \
+              dist/debug/app-play-debug.apk \
+              --clobber
+            gh release edit latest \
+              --title "AntennaPod Audio Skip (Latest)" \
+              --notes-file release-notes.md \
+              --latest
+          else
+            if gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" >/dev/null 2>&1; then
+              gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+                -f sha="${GITHUB_SHA}" \
+                -F force=true
+            fi
+            gh release create latest \
+              dist/release/app-play-release.apk \
+              dist/debug/app-play-debug.apk \
+              --target "${GITHUB_SHA}" \
+              --title "AntennaPod Audio Skip (Latest)" \
+              --notes-file release-notes.md \
+              --latest
+          fi
