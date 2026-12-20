@@ -11,7 +11,9 @@ import androidx.test.core.app.ApplicationProvider;
 import com.google.android.material.button.MaterialButtonToggleGroup;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.android.controller.ActivityController;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -22,10 +24,12 @@ import de.danoeh.antennapod.playback.service.skip.SkipMarker;
 import de.danoeh.antennapod.playback.service.skip.SkipRule;
 import de.danoeh.antennapod.playback.service.skip.SkipSample;
 import de.danoeh.antennapod.playback.service.skip.SkipWaveform;
+import de.danoeh.antennapod.storage.preferences.UserPreferences;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
@@ -198,5 +202,86 @@ public class AudioSkipRulesUiTest {
 
         SkipWaveform coarse = new SkipWaveform(9_000, 11_000, new float[100], new float[100]);
         assertFalse(SampleEditorView.isHighResAdequate(coarse, 10_000, 10_500, 320));
+    }
+
+    @Test
+    public void rulesListAndEditRuleIntentsPreserveEpisodeContextAndMode() {
+        Context context = ApplicationProvider.getApplicationContext();
+        Uri episodeUri = Uri.parse("file:///episode.mp3");
+        Intent listIntent = AudioSkipRulesActivity.createRulesListIntent(
+                context, 42L, 99L, episodeUri, 75_000L, 600_000L);
+        assertEquals(42L, listIntent.getLongExtra(AudioSkipRulesActivity.EXTRA_FEED_ID, -1));
+        assertFalse(listIntent.getBooleanExtra(AudioSkipRulesActivity.EXTRA_PLAYER_ORIGIN, true));
+        assertNull(listIntent.getStringExtra(AudioSkipRulesActivity.EXTRA_RULE_ID));
+        assertEquals(99L, listIntent.getLongExtra(AudioSkipRulesActivity.EXTRA_EPISODE_ID, -1));
+        assertEquals(episodeUri.toString(), listIntent.getStringExtra(AudioSkipRulesActivity.EXTRA_EPISODE_URI));
+        assertEquals(75_000L, listIntent.getLongExtra(AudioSkipRulesActivity.EXTRA_POSITION, -1));
+        assertEquals(600_000L, listIntent.getLongExtra(AudioSkipRulesActivity.EXTRA_DURATION, -1));
+
+        Intent listWithoutSource = AudioSkipRulesActivity.createRulesListIntent(
+                context, 42L, 99L, null, 75_000L, 600_000L);
+        assertFalse(listWithoutSource.getBooleanExtra(AudioSkipRulesActivity.EXTRA_PLAYER_ORIGIN, true));
+        assertNull(listWithoutSource.getStringExtra(AudioSkipRulesActivity.EXTRA_EPISODE_URI));
+
+        Intent editRuleIntent = AudioSkipRulesActivity.createEditRuleIntent(
+                context, 42L, "rule-7", 99L, episodeUri, 75_000L, 600_000L);
+        assertTrue(editRuleIntent.getBooleanExtra(AudioSkipRulesActivity.EXTRA_PLAYER_ORIGIN, false));
+        assertEquals("rule-7", editRuleIntent.getStringExtra(AudioSkipRulesActivity.EXTRA_RULE_ID));
+        assertNull(editRuleIntent.getStringExtra(AudioSkipRulesActivity.EXTRA_TARGET_MARKER));
+        assertEquals(episodeUri.toString(), editRuleIntent.getStringExtra(AudioSkipRulesActivity.EXTRA_EPISODE_URI));
+
+        Intent fineTuneIntent = AudioSkipRulesActivity.createEditRuleMarkerIntent(
+                context, 42L, "rule-7", SkipMarker.START, 99L, episodeUri, 10_000L, 600_000L,
+                10_000L, 12_000L, "s-1");
+        assertEquals(10_000L, fineTuneIntent.getLongExtra(AudioSkipRulesActivity.EXTRA_SELECTION_START, -1));
+        assertEquals(12_000L, fineTuneIntent.getLongExtra(AudioSkipRulesActivity.EXTRA_SELECTION_END, -1));
+        assertEquals("s-1", fineTuneIntent.getStringExtra(AudioSkipRulesActivity.EXTRA_REPLACE_SAMPLE_ID));
+    }
+
+    @Test
+    public void resolveReplaceIndexReplacesExactSampleOrAddsEndWhenUseStartAsEndWasEnabled() {
+        int[] hashes = new int[30];
+        Arrays.fill(hashes, 0x456789ab);
+        AudioFingerprint fp = new AudioFingerprint(8_000, 64, 32, hashes);
+        SkipSample start = new SkipSample("start-1", SkipMarker.START, 1_500, 0, fp);
+        SkipSample end = new SkipSample("end-1", SkipMarker.END, 1_500, 0, fp);
+
+        SkipRule rule = new SkipRule("r1", "Ads", true, SkipRule.Type.BETWEEN, 10_000, 120_000,
+                SkipRule.MissingEndBehavior.UNTOUCHED, 0, 0, 0, 0, Arrays.asList(start, end));
+        assertEquals(0, AudioSkipRulesActivity.resolveReplaceIndex(rule, SkipMarker.START, "start-1"));
+        assertEquals(1, AudioSkipRulesActivity.resolveReplaceIndex(rule, SkipMarker.END, "end-1"));
+        assertEquals(-1, AudioSkipRulesActivity.resolveReplaceIndex(rule, SkipMarker.END, "start-1"));
+        assertEquals(-1, AudioSkipRulesActivity.resolveReplaceIndex(rule, SkipMarker.END, "missing"));
+
+        SkipRule shared = new SkipRule("r1", "Ads", true, SkipRule.Type.BETWEEN, 10_000, 120_000,
+                SkipRule.MissingEndBehavior.UNTOUCHED, 0, 0, 0, 0, Collections.singletonList(start))
+                .withUseStartAsEnd(true);
+        assertEquals(0, AudioSkipRulesActivity.resolveReplaceIndex(shared, SkipMarker.START, "start-1"));
+        int sharedEndReplaceIndex = AudioSkipRulesActivity.resolveReplaceIndex(shared, SkipMarker.END, "start-1");
+        assertEquals(-1, sharedEndReplaceIndex);
+
+        SkipSample newEnd = new SkipSample("end-new", SkipMarker.END, 1_500, 0, fp);
+        SkipRule updated = AudioSkipRulesActivity.applySampleResult(shared, newEnd, sharedEndReplaceIndex);
+        assertFalse(updated.useStartAsEnd);
+        assertEquals(2, updated.samples.size());
+        assertEquals("end-new", updated.samples.get(1).id);
+    }
+
+    @Test
+    public void launchWithRulesListIntentShowsRulesListWithEpisodeContextPreSeeded() {
+        Context context = ApplicationProvider.getApplicationContext();
+        UserPreferences.init(context);
+        Uri episodeUri = Uri.parse("file:///episode.mp3");
+        Intent intent = AudioSkipRulesActivity.createRulesListIntent(
+                context, 42L, 99L, episodeUri, 75_000L, 600_000L);
+        try (ActivityController<AudioSkipRulesActivity> controller =
+                     Robolectric.buildActivity(AudioSkipRulesActivity.class, intent).create().start().resume()) {
+            AudioSkipRulesActivity activity = controller.get();
+            assertNotNull(activity.findViewById(R.id.audioSkipAddRule));
+            assertNotNull(activity.findViewById(R.id.audioSkipRulesList));
+            assertEquals(episodeUri.toString(),
+                    activity.getIntent().getStringExtra(AudioSkipRulesActivity.EXTRA_EPISODE_URI));
+            assertEquals(99L, activity.getIntent().getLongExtra(AudioSkipRulesActivity.EXTRA_EPISODE_ID, -1));
+        }
     }
 }

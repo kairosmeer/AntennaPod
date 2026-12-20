@@ -103,6 +103,8 @@ public final class SampleEditorView extends LinearLayout {
     private final String preferredEpisodeUri;
     private final long preferredPosition;
     private final long preferredDuration;
+    private final long preferredSelectionStart;
+    private final long preferredSelectionEnd;
     private final SkipManager manager;
     private final WaveformView waveformView;
     private final View episodeCard;
@@ -163,6 +165,14 @@ public final class SampleEditorView extends LinearLayout {
                             long preferredEpisodeId, String preferredEpisodeUri, long preferredPosition,
                             long preferredDuration,
                             Consumer<SkipSampleResult> onSaved, Runnable onCancel) {
+        this(context, feedId, rule, marker, replaceIndex, preferredEpisodeId, preferredEpisodeUri,
+                preferredPosition, preferredDuration, -1, -1, onSaved, onCancel);
+    }
+
+    public SampleEditorView(Context context, long feedId, SkipRule rule, SkipMarker marker, int replaceIndex,
+                            long preferredEpisodeId, String preferredEpisodeUri, long preferredPosition,
+                            long preferredDuration, long preferredSelectionStart, long preferredSelectionEnd,
+                            Consumer<SkipSampleResult> onSaved, Runnable onCancel) {
         super(context);
         this.feedId = feedId;
         this.marker = marker;
@@ -173,6 +183,8 @@ public final class SampleEditorView extends LinearLayout {
         this.preferredEpisodeUri = preferredEpisodeUri;
         this.preferredPosition = preferredPosition;
         this.preferredDuration = preferredDuration;
+        this.preferredSelectionStart = preferredSelectionStart;
+        this.preferredSelectionEnd = preferredSelectionEnd;
         manager = SkipManager.getInstance(context);
         setOrientation(VERTICAL);
         setPadding(dp(16), dp(12), dp(16), dp(24));
@@ -404,8 +416,12 @@ public final class SampleEditorView extends LinearLayout {
         episode = value;
         waveformCache = cacheForEpisode(value);
         episodeDuration = Math.max(1, value.durationMs);
-        long initialPosition = isPreferredEpisode(value) && preferredPosition >= 0 ? preferredPosition : -1;
-        SkipSelectionMath.InitialState initial = SkipSelectionMath.initialState(episodeDuration, initialPosition);
+        boolean preferred = isPreferredEpisode(value);
+        long initialPosition = preferred && preferredPosition >= 0 ? preferredPosition : -1;
+        long initialSelectionStart = preferred ? preferredSelectionStart : -1;
+        long initialSelectionEnd = preferred ? preferredSelectionEnd : -1;
+        SkipSelectionMath.InitialState initial = SkipSelectionMath.initialState(
+                episodeDuration, initialPosition, initialSelectionStart, initialSelectionEnd);
         windowStart = initial.windowStart;
         windowLength = initial.windowLength;
         selectionStart = initial.selectionStart;

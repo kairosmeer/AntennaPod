@@ -64,6 +64,9 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     public static final String EXTRA_DURATION = "duration";
     public static final String EXTRA_RULE_ID = "ruleId";
     public static final String EXTRA_TARGET_MARKER = "targetMarker";
+    public static final String EXTRA_SELECTION_START = "selectionStart";
+    public static final String EXTRA_SELECTION_END = "selectionEnd";
+    public static final String EXTRA_REPLACE_SAMPLE_ID = "replaceSampleId";
     private static final long DEFAULT_MISSING_MARKER_OFFSET_MS = 15_000;
 
     private static final String STATE_SCREEN = "screen";
@@ -155,7 +158,10 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
             draft = ruleFromState(state);
             showEditor();
         } else if (targetRuleId != null && !targetRuleId.isEmpty()) {
-            openExistingRuleForMarker(targetRuleId, parseTargetMarker(targetMarkerName));
+            openExistingRuleForMarker(targetRuleId, parseTargetMarker(targetMarkerName),
+                    getIntent().getStringExtra(EXTRA_REPLACE_SAMPLE_ID),
+                    getIntent().getLongExtra(EXTRA_SELECTION_START, -1),
+                    getIntent().getLongExtra(EXTRA_SELECTION_END, -1));
         } else if (playerOrigin) {
             editingExistingRule = false;
             draft = new SkipRule(UUID.randomUUID().toString(), "", true,
@@ -173,16 +179,83 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     public static Intent createEditRuleMarkerIntent(Context context, long feedId, String ruleId,
                                                     SkipMarker targetMarker, long episodeId,
                                                     Uri episodeUri, long positionMs, long durationMs) {
+        return createEditRuleMarkerIntent(context, feedId, ruleId, targetMarker, episodeId,
+                episodeUri, positionMs, durationMs, -1, -1, null);
+    }
+
+    public static Intent createEditRuleMarkerIntent(Context context, long feedId, String ruleId,
+                                                    @Nullable SkipMarker targetMarker, long episodeId,
+                                                    Uri episodeUri, long positionMs, long durationMs,
+                                                    long selectionStartMs, long selectionEndMs,
+                                                    @Nullable String replaceSampleId) {
         Intent intent = new Intent(context, AudioSkipRulesActivity.class);
         intent.putExtra(EXTRA_FEED_ID, feedId);
         intent.putExtra(EXTRA_PLAYER_ORIGIN, true);
         intent.putExtra(EXTRA_RULE_ID, ruleId);
-        intent.putExtra(EXTRA_TARGET_MARKER, targetMarker.name());
+        if (targetMarker != null) {
+            intent.putExtra(EXTRA_TARGET_MARKER, targetMarker.name());
+        }
         intent.putExtra(EXTRA_EPISODE_ID, episodeId);
         intent.putExtra(EXTRA_EPISODE_URI, episodeUri.toString());
         intent.putExtra(EXTRA_POSITION, positionMs);
         intent.putExtra(EXTRA_DURATION, durationMs);
+        if (selectionStartMs >= 0 && selectionEndMs > selectionStartMs) {
+            intent.putExtra(EXTRA_SELECTION_START, selectionStartMs);
+            intent.putExtra(EXTRA_SELECTION_END, selectionEndMs);
+        }
+        if (replaceSampleId != null && !replaceSampleId.isEmpty()) {
+            intent.putExtra(EXTRA_REPLACE_SAMPLE_ID, replaceSampleId);
+        }
         return intent;
+    }
+
+    public static Intent createEditRuleIntent(Context context, long feedId, String ruleId,
+                                              long episodeId, @Nullable Uri episodeUri,
+                                              long positionMs, long durationMs) {
+        Intent intent = new Intent(context, AudioSkipRulesActivity.class);
+        intent.putExtra(EXTRA_FEED_ID, feedId);
+        intent.putExtra(EXTRA_PLAYER_ORIGIN, true);
+        intent.putExtra(EXTRA_RULE_ID, ruleId);
+        putEpisodeContext(intent, episodeId, episodeUri, positionMs, durationMs);
+        return intent;
+    }
+
+    public static Intent createRulesListIntent(Context context, long feedId, long episodeId,
+                                               @Nullable Uri episodeUri, long positionMs,
+                                               long durationMs) {
+        Intent intent = new Intent(context, AudioSkipRulesActivity.class);
+        intent.putExtra(EXTRA_FEED_ID, feedId);
+        intent.putExtra(EXTRA_PLAYER_ORIGIN, false);
+        putEpisodeContext(intent, episodeId, episodeUri, positionMs, durationMs);
+        return intent;
+    }
+
+    private static void putEpisodeContext(Intent intent, long episodeId, @Nullable Uri episodeUri,
+                                          long positionMs, long durationMs) {
+        if (episodeUri != null && (!SkipStreamingSource.isStreaming(episodeUri)
+                || durationMs >= SkipSelectionMath.MIN_SELECTION_MS)) {
+            intent.putExtra(EXTRA_EPISODE_ID, episodeId);
+            intent.putExtra(EXTRA_EPISODE_URI, episodeUri.toString());
+            intent.putExtra(EXTRA_POSITION, positionMs);
+            intent.putExtra(EXTRA_DURATION, durationMs);
+        }
+    }
+
+    static int resolveReplaceIndex(@Nullable SkipRule rule, @Nullable SkipMarker targetMarker,
+                                   @Nullable String replaceSampleId) {
+        if (rule == null || targetMarker == null || replaceSampleId == null || replaceSampleId.isEmpty()) {
+            return -1;
+        }
+        if (targetMarker == SkipMarker.END && rule.useStartAsEnd) {
+            return -1;
+        }
+        for (int index = 0; index < rule.samples.size(); index++) {
+            SkipSample sample = rule.samples.get(index);
+            if (sample.marker == targetMarker && replaceSampleId.equals(sample.id)) {
+                return index;
+            }
+        }
+        return -1;
     }
 
     public static long resolveMissingMarkerPosition(SkipMarker targetMarker, long detectedTimeMs,
@@ -233,7 +306,9 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         }
     }
 
-    private void openExistingRuleForMarker(String ruleId, @Nullable SkipMarker targetMarker) {
+    private void openExistingRuleForMarker(String ruleId, @Nullable SkipMarker targetMarker,
+                                           @Nullable String replaceSampleId,
+                                           long selectionStartMs, long selectionEndMs) {
         disposables.add(Single.fromCallable(() -> skipManager.getRules(String.valueOf(feedId)))
                 .subscribeOn(Schedulers.computation())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -254,7 +329,8 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
                     draft = matched;
                     showEditor();
                     if (targetMarker != null) {
-                        openSampleEditor(targetMarker, -1);
+                        int replaceIndex = resolveReplaceIndex(matched, targetMarker, replaceSampleId);
+                        openSampleEditor(targetMarker, replaceIndex, selectionStartMs, selectionEndMs);
                     }
                 }, this::showError));
     }
@@ -808,14 +884,19 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
     }
 
     private void openSampleEditor(SkipMarker marker, int index) {
+        openSampleEditor(marker, index, -1, -1);
+    }
+
+    private void openSampleEditor(SkipMarker marker, int index,
+                                  long selectionStartMs, long selectionEndMs) {
         SkipRule currentDraft = readDraft(true, false);
         if (currentDraft == null) {
             return;
         }
         draft = currentDraft;
         getIntent().putExtra(SampleEditorView.EXTRA_MARKER, marker.name());
-        long preferredPosition = playerOrigin ? getIntent().getLongExtra(EXTRA_POSITION, -1) : -1;
-        if (playerOrigin && !editingExistingRule && marker == SkipMarker.END) {
+        long preferredPosition = getIntent().getLongExtra(EXTRA_POSITION, -1);
+        if (preferredPosition >= 0 && !editingExistingRule && marker == SkipMarker.END) {
             for (SkipSample sample : draft.samples) {
                 if (sample.marker == SkipMarker.START && sample.sourcePositionMs >= 0) {
                     preferredPosition = sample.sourcePositionMs;
@@ -824,10 +905,11 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
             }
         }
         SampleEditorView view = new SampleEditorView(this, feedId, draft, marker, index,
-                playerOrigin ? getIntent().getLongExtra(EXTRA_EPISODE_ID, -1) : -1,
-                playerOrigin ? getIntent().getStringExtra(EXTRA_EPISODE_URI) : null,
+                getIntent().getLongExtra(EXTRA_EPISODE_ID, -1),
+                getIntent().getStringExtra(EXTRA_EPISODE_URI),
                 preferredPosition,
-                playerOrigin ? getIntent().getLongExtra(EXTRA_DURATION, -1) : -1,
+                getIntent().getLongExtra(EXTRA_DURATION, -1),
+                selectionStartMs, selectionEndMs,
                 result -> {
                     this.draft = applySampleResult(this.draft, result.sample, result.replaceIndex);
                     initialSampleFlow = false;
@@ -1100,7 +1182,7 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
                 return;
             }
             List<SampleEditorView.EpisodeInfo> availableEpisodes = new ArrayList<>(episodes);
-            String source = playerOrigin ? getIntent().getStringExtra(EXTRA_EPISODE_URI) : null;
+            String source = getIntent().getStringExtra(EXTRA_EPISODE_URI);
             Uri sourceUri = source == null ? null : Uri.parse(source);
             if (SkipStreamingSource.isStreaming(sourceUri)) {
                 availableEpisodes.add(0, new SampleEditorView.EpisodeInfo(
@@ -1115,6 +1197,15 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
             }
             testEpisodeInput.setAdapter(new ArrayAdapter<>(this,
                     android.R.layout.simple_spinner_dropdown_item, labels));
+            long preferredEpisodeId = getIntent().getLongExtra(EXTRA_EPISODE_ID, -1);
+            if (preferredEpisodeId >= 0) {
+                for (int index = 0; index < availableEpisodes.size(); index++) {
+                    if (availableEpisodes.get(index).id == preferredEpisodeId) {
+                        testEpisodeInput.setSelection(index);
+                        break;
+                    }
+                }
+            }
             testEpisodeInput.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
                 boolean streaming = position >= 0 && position < testEpisodes.size()
                         && SkipStreamingSource.isStreaming(testEpisodes.get(position).uri);

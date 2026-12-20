@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.net.Uri;
 import android.util.Log;
 import android.view.LayoutInflater;
+import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
@@ -61,6 +62,7 @@ import de.danoeh.antennapod.R;
 import de.danoeh.antennapod.activity.MainActivity;
 import de.danoeh.antennapod.ui.common.Converter;
 import de.danoeh.antennapod.ui.screen.chapter.ChaptersFragment;
+import de.danoeh.antennapod.ui.screen.feed.preferences.FeedSettingsFragment;
 import de.danoeh.antennapod.ui.screen.feed.preferences.SkipPreferenceDialog;
 import de.danoeh.antennapod.ui.screen.feed.preferences.audioskip.AudioSkipRulesActivity;
 import de.danoeh.antennapod.event.FeedItemEvent;
@@ -74,6 +76,7 @@ import de.danoeh.antennapod.event.playback.SpeedChangedEvent;
 import de.danoeh.antennapod.ui.episodes.FavoriteAnimation;
 import de.danoeh.antennapod.ui.episodeslist.FeedItemMenuHandler;
 import de.danoeh.antennapod.model.feed.Chapter;
+import de.danoeh.antennapod.model.feed.Feed;
 import de.danoeh.antennapod.model.feed.FeedItem;
 import de.danoeh.antennapod.model.feed.FeedMedia;
 import de.danoeh.antennapod.playback.cast.CastEnabledActivity;
@@ -860,8 +863,62 @@ public class AudioPlayerFragment extends Fragment implements
         EventBus.getDefault().post(new PlaybackPositionEvent(media.getPosition(), media.getDuration()));
     }
 
+    private void openAudioSkipRules() {
+        if (currentMedia == null || currentMedia.getItem() == null
+                || currentMedia.getItem().getFeed() == null || getContext() == null) {
+            return;
+        }
+        final FeedMedia capturedMedia = currentMedia;
+        final FeedItem item = capturedMedia.getItem();
+        final long feedId = item.getFeed().getId();
+        final long episodeId = item.getId();
+        PlaybackController.bindToMedia3Service(getContext(), controller -> {
+            Uri sourceUri = getCurrentSkipSource(controller, capturedMedia);
+            long position = Math.max(0, controller.getCurrentPosition());
+            long duration = resolveSkipDuration(controller, capturedMedia);
+            controller.pause();
+            if (getActivity() != null && isAdded()) {
+                getActivity().runOnUiThread(() -> {
+                    if (!isAdded() || getActivity() == null) {
+                        return;
+                    }
+                    Intent intent = AudioSkipRulesActivity.createRulesListIntent(
+                            requireContext(), feedId, episodeId, sourceUri, position, duration);
+                    startActivity(intent);
+                });
+            }
+        });
+    }
+
+    private void openPodcastSettings() {
+        if (currentMedia == null || currentMedia.getItem() == null
+                || !(getActivity() instanceof MainActivity)) {
+            return;
+        }
+        Feed feed = currentMedia.getItem().getFeed();
+        if (feed == null || feed.getState() == Feed.STATE_NOT_SUBSCRIBED) {
+            return;
+        }
+        MainActivity mainActivity = (MainActivity) requireActivity();
+        mainActivity.getBottomSheet().setState(BottomSheetBehavior.STATE_COLLAPSED);
+        mainActivity.loadChildFragment(FeedSettingsFragment.newInstance(feed));
+    }
+
+    static void updatePlayerSkipAndSettingsMenu(Menu menu, @Nullable FeedMedia media) {
+        Feed feed = media != null && media.getItem() != null ? media.getItem().getFeed() : null;
+        MenuItem skipRulesItem = menu.findItem(R.id.player_audio_skip_rules);
+        if (skipRulesItem != null) {
+            skipRulesItem.setVisible(feed != null);
+        }
+        MenuItem podcastSettingsItem = menu.findItem(R.id.player_podcast_settings);
+        if (podcastSettingsItem != null) {
+            podcastSettingsItem.setVisible(feed != null && feed.getState() != Feed.STATE_NOT_SUBSCRIBED);
+        }
+    }
+
     public void setupOptionsMenu() {
         toolbar.getMenu().findItem(R.id.player_show_chapters).setVisible(true);
+        updatePlayerSkipAndSettingsMenu(toolbar.getMenu(), currentMedia);
         FeedItemMenuHandler.onPrepareMenu(toolbar.getMenu(),
                 Collections.singletonList(currentMedia.getItem()));
         FavoriteAnimation.animateIfNewlyFavorite(toolbar, R.id.remove_from_favorites_item, currentMedia.getItem());
@@ -889,6 +946,12 @@ public class AudioPlayerFragment extends Fragment implements
             return true;
         } else if (itemId == R.id.player_show_chapters) {
             showSkipAnalysisDialog();
+            return true;
+        } else if (itemId == R.id.player_audio_skip_rules) {
+            openAudioSkipRules();
+            return true;
+        } else if (itemId == R.id.player_podcast_settings) {
+            openPodcastSettings();
             return true;
         }
         return false;

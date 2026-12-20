@@ -59,6 +59,20 @@
     </item>
 
     <item
+        android:id="@+id/player_audio_skip_rules"
+        custom:showAsAction="never"
+        android:title="@string/audio_skip_rules_title"
+        android:visible="false">
+    </item>
+
+    <item
+        android:id="@+id/player_podcast_settings"
+        custom:showAsAction="never"
+        android:title="@string/feed_settings_label"
+        android:visible="false">
+    </item>
+
+    <item
         android:id="@+id/transcript_item"
         android:icon="@drawable/transcript"
         android:title="@string/show_transcript"

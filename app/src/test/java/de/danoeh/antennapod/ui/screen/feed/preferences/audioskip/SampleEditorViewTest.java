@@ -193,18 +193,38 @@ public class SampleEditorViewTest {
         assertTrue(SampleEditorView.isHighResAdequate(narrowMaxPoints, 9_500, 10_500, 6_000));
     }
 
+    @Test
+    public void explicitSelectionRangePreSelectsExactMarkerAndZoomsWindow() throws Exception {
+        SampleEditorView editor = createMountedEditor(
+                "skip-cache://preselect-" + UUID.randomUUID(), 20_000L, 60_000L, 20_000L, 22_000L);
+        EditText startInput = editor.findViewById(R.id.audioSkipSampleStart);
+        EditText endInput = editor.findViewById(R.id.audioSkipSampleEnd);
+        TextView zoomLabel = editor.findViewById(R.id.audioSkipZoomLabel);
+
+        assertEquals("00:20.000", startInput.getText().toString());
+        assertEquals("00:22.000", endInput.getText().toString());
+        assertEquals("8s", zoomLabel.getText().toString());
+    }
+
     private SampleEditorView createMountedEditor(String episodeUri) throws Exception {
-        return createMountedEditor(episodeUri, 10_000L, 60_000L);
+        return createMountedEditor(episodeUri, 10_000L, 60_000L, -1L, -1L);
     }
 
     private SampleEditorView createMountedEditor(String episodeUri, long positionMs, long durationMs)
+            throws Exception {
+        return createMountedEditor(episodeUri, positionMs, durationMs, -1L, -1L);
+    }
+
+    private SampleEditorView createMountedEditor(String episodeUri, long positionMs, long durationMs,
+                                                 long selectionStartMs, long selectionEndMs)
             throws Exception {
         Activity activity = Robolectric.buildActivity(Activity.class).create().start().resume().visible().get();
         activity.setTheme(R.style.Theme_AntennaPod_Light);
         SkipRule draft = new SkipRule("rule-1", "Ads", true, SkipRule.Type.BETWEEN, 10_000, 120_000,
                 SkipRule.MissingEndBehavior.UNTOUCHED, 0, 0, 0, 0, Collections.emptyList());
         SampleEditorView editor = new SampleEditorView(activity, 1L, draft, SkipMarker.START, -1,
-                100L, episodeUri, positionMs, durationMs, ignored -> { }, () -> { });
+                100L, episodeUri, positionMs, durationMs, selectionStartMs, selectionEndMs,
+                ignored -> { }, () -> { });
         activity.setContentView(editor);
         editor.measure(
                 View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),

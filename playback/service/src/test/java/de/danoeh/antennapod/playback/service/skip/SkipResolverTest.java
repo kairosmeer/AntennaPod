@@ -7,6 +7,8 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class SkipResolverTest {
@@ -439,6 +441,95 @@ public class SkipResolverTest {
         assertEquals(SkipRule.Type.FINISH, ending.type);
         assertEquals(120_000, ending.endMs);
         assertTrue(resolve(finish.withEnabled(false), Collections.singletonList(start(5_000)), COMPLETE).isEmpty());
+    }
+
+    @Test
+    public void betweenOccurrencesExposeDualScoresSampleIdsAndMarkerBounds() {
+        SkipRule rule = rule(SkipRule.Type.BETWEEN, 5_000, 40_000, 0, 0, 0);
+        List<SkipMarkerHit> hits = Arrays.asList(
+                new SkipMarkerHit("rule", "start-variant", SkipMarker.START, 10_000, 1.0f),
+                new SkipMarkerHit("rule", "end-variant", SkipMarker.END, 25_000, 0.82f));
+        List<SkipOccurrence> result = resolve(rule, hits, COMPLETE);
+        assertEquals(1, result.size());
+        SkipOccurrence occurrence = result.get(0);
+        assertTrue(occurrence.hasEndScore());
+        assertEquals(0.82f, occurrence.score, 0.0001f);
+        assertEquals(1.0f, occurrence.startScore, 0.0001f);
+        assertEquals(0.82f, occurrence.endScore, 0.0001f);
+        assertEquals("start-variant", occurrence.startSampleId);
+        assertEquals("end-variant", occurrence.endSampleId);
+        assertEquals(10_000, occurrence.startMs);
+        assertEquals(12_000, occurrence.startMarkerEndMs);
+        assertEquals(25_000, occurrence.endMarkerStartMs);
+        assertEquals(27_000, occurrence.endMs);
+    }
+
+    @Test
+    public void sharedStartAsEndExposesDualScoresAndBothMarkerBounds() {
+        SkipRule rule = rule(SkipRule.Type.BETWEEN, 5_000, 40_000, 0, 0, 0).withUseStartAsEnd(true);
+        List<SkipMarkerHit> hits = Arrays.asList(
+                new SkipMarkerHit("rule", "start", SkipMarker.START, 10_000, 0.96f),
+                new SkipMarkerHit("rule", "start-variant", SkipMarker.START, 25_000, 0.84f));
+        List<SkipOccurrence> result = resolve(rule, hits, COMPLETE);
+        assertEquals(1, result.size());
+        SkipOccurrence occurrence = result.get(0);
+        assertTrue(occurrence.hasEndScore());
+        assertEquals(0.84f, occurrence.score, 0.0001f);
+        assertEquals(0.96f, occurrence.startScore, 0.0001f);
+        assertEquals(0.84f, occurrence.endScore, 0.0001f);
+        assertEquals("start", occurrence.startSampleId);
+        assertEquals("start-variant", occurrence.endSampleId);
+        assertEquals(12_000, occurrence.startMarkerEndMs);
+        assertEquals(25_000, occurrence.endMarkerStartMs);
+        assertEquals(27_000, occurrence.endMs);
+    }
+
+    @Test
+    public void fallbackFixedAndFinishLeaveEndScoreUnset() {
+        SkipRule fallbackRule = rule(SkipRule.Type.BETWEEN, 0, 30_000, 10_000, 0, 0);
+        SkipOccurrence fallback = resolve(fallbackRule,
+                Collections.singletonList(new SkipMarkerHit("rule", "start", SkipMarker.START, 5_000, 0.91f)),
+                COMPLETE).get(0);
+        assertFalse(fallback.hasEndScore());
+        assertTrue(Float.isNaN(fallback.endScore));
+        assertEquals(0.91f, fallback.score, 0.0001f);
+        assertEquals(0.91f, fallback.startScore, 0.0001f);
+        assertEquals("start", fallback.startSampleId);
+        assertNull(fallback.endSampleId);
+        assertEquals(7_000, fallback.startMarkerEndMs);
+        assertEquals(-1, fallback.endMarkerStartMs);
+
+        SkipRule fixedRule = rule(SkipRule.Type.FIXED, 0, 0, 0, 0, 0);
+        SkipOccurrence fixed = resolve(fixedRule,
+                Collections.singletonList(new SkipMarkerHit("rule", "start", SkipMarker.START, 8_000, 0.88f)),
+                COMPLETE).get(0);
+        assertFalse(fixed.hasEndScore());
+        assertTrue(Float.isNaN(fixed.endScore));
+        assertEquals(0.88f, fixed.startScore, 0.0001f);
+        assertEquals("start", fixed.startSampleId);
+        assertNull(fixed.endSampleId);
+        assertEquals(10_000, fixed.startMarkerEndMs);
+        assertEquals(-1, fixed.endMarkerStartMs);
+
+        SkipRule finishRule = rule(SkipRule.Type.FINISH, 0, 0, 0, 0, 0);
+        SkipOccurrence finish = resolve(finishRule,
+                Collections.singletonList(new SkipMarkerHit("rule", "start-variant", SkipMarker.START, 90_000, 0.93f)),
+                COMPLETE).get(0);
+        assertFalse(finish.hasEndScore());
+        assertTrue(Float.isNaN(finish.endScore));
+        assertEquals(0.93f, finish.startScore, 0.0001f);
+        assertEquals("start-variant", finish.startSampleId);
+        assertNull(finish.endSampleId);
+        assertEquals(92_000, finish.startMarkerEndMs);
+        assertEquals(-1, finish.endMarkerStartMs);
+
+        SkipOccurrence legacy = new SkipOccurrence("rule", 1_000, 5_000, 0.75f);
+        assertFalse(legacy.hasEndScore());
+        assertEquals(0.75f, legacy.startScore, 0.0001f);
+        assertNull(legacy.startSampleId);
+        assertNull(legacy.endSampleId);
+        assertEquals(-1, legacy.startMarkerEndMs);
+        assertEquals(-1, legacy.endMarkerStartMs);
     }
 
     private static List<SkipOccurrence> resolve(SkipRule rule, List<SkipMarkerHit> hits, List<SkipCoverage> coverage) {

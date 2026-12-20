@@ -8,6 +8,7 @@ final class SkipSelectionMath {
     static final long MIN_WINDOW_MS = 500;
     static final long MAX_WINDOW_MS = 90_000;
     static final long DEFAULT_WINDOW_MS = 20_000;
+    private static final long MIN_FOCUSED_WINDOW_MS = 2_000;
     private static final long DEFAULT_SELECTION_MS = 4_000;
 
     private SkipSelectionMath() {
@@ -35,6 +36,27 @@ final class SkipSelectionMath {
             cursor = 0;
         }
         return new InitialState(windowStart, windowLength, selectionStart, selectionEnd, cursor);
+    }
+
+    static InitialState initialState(long episodeDurationMs, long preferredPositionMs,
+                                     long preferredSelectionStartMs, long preferredSelectionEndMs) {
+        if (preferredSelectionStartMs < 0 || preferredSelectionEndMs <= preferredSelectionStartMs) {
+            return initialState(episodeDurationMs, preferredPositionMs);
+        }
+        long duration = Math.max(1, episodeDurationMs);
+        long clampedStart = clamp(preferredSelectionStartMs, 0, Math.max(0, duration - MIN_SELECTION_MS));
+        long maxEnd = Math.min(duration, clampedStart + MAX_SELECTION_MS);
+        long clampedEnd = clamp(preferredSelectionEndMs, Math.min(duration, clampedStart + MIN_SELECTION_MS), maxEnd);
+        if (clampedEnd - clampedStart < MIN_SELECTION_MS && duration >= MIN_SELECTION_MS) {
+            clampedStart = Math.max(0, clampedEnd - MIN_SELECTION_MS);
+        }
+        long selectionLength = Math.max(1, clampedEnd - clampedStart);
+        long targetWindow = clamp(selectionLength * 4, MIN_FOCUSED_WINDOW_MS, DEFAULT_WINDOW_MS);
+        long maxWindow = Math.min(MAX_WINDOW_MS, duration);
+        long windowLength = Math.min(maxWindow, Math.max(targetWindow, selectionLength + selectionLength / 4));
+        long center = clampedStart + selectionLength / 2;
+        long windowStart = clampWindowStart(center - windowLength / 2, windowLength, duration);
+        return new InitialState(windowStart, windowLength, clampedStart, clampedEnd, clampedStart);
     }
 
     static SelectionRange setStartFromCursor(long cursorMs, long selectionStart, long selectionEnd,

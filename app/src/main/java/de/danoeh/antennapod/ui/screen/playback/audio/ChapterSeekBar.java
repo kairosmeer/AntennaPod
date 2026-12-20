@@ -103,13 +103,20 @@ public class ChapterSeekBar extends androidx.appcompat.widget.AppCompatSeekBar {
                         snapshot.detections.size()) + ". " + diagnostic);
             } else if (!snapshot.occurrences.isEmpty()) {
                 SkipOccurrence occurrence = snapshot.occurrences.get(0);
+                String start = Converter.getDurationStringLong((int) occurrence.startMs);
+                String end = Converter.getDurationStringLong((int) occurrence.endMs);
+                String detected = occurrence.hasEndScore()
+                        ? getContext().getString(
+                                R.string.audio_skip_playback_detected_with_pair_quality_accessibility,
+                                start, end,
+                                Math.round(occurrence.startScore * 100),
+                                Math.round(occurrence.endScore * 100))
+                        : getContext().getString(
+                                R.string.audio_skip_playback_detected_with_quality_accessibility,
+                                start, end, Math.round(occurrence.score * 100));
                 setContentDescription(getContext().getString(
                         R.string.audio_skip_playback_detected_count_accessibility,
-                        snapshot.occurrences.size()) + ". " + getContext().getString(
-                        R.string.audio_skip_playback_detected_with_quality_accessibility,
-                        Converter.getDurationStringLong((int) occurrence.startMs),
-                        Converter.getDurationStringLong((int) occurrence.endMs),
-                        Math.round(occurrence.score * 100)));
+                        snapshot.occurrences.size()) + ". " + detected);
             } else if (!snapshot.detections.isEmpty()) {
                 setContentDescription(getContext().getString(
                         R.string.audio_skip_playback_diagnostics_count_accessibility,

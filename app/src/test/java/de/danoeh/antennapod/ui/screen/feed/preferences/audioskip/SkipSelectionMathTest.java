@@ -160,6 +160,54 @@ public class SkipSelectionMathTest {
     }
 
     @Test
+    public void initialStateWithExplicitRangeCentersAndZoomsForMidEpisodeStartAndEnd() {
+        SkipSelectionMath.InitialState mid = SkipSelectionMath.initialState(600_000, 50_000, 100_000, 102_000);
+        assertEquals(100_000, mid.selectionStart);
+        assertEquals(102_000, mid.selectionEnd);
+        assertEquals(8_000, mid.windowLength);
+        assertEquals(97_000, mid.windowStart);
+        assertEquals(100_000, mid.cursor);
+
+        SkipSelectionMath.InitialState startOfEpisode = SkipSelectionMath.initialState(60_000, 0, 0, 1_500);
+        assertEquals(0, startOfEpisode.windowStart);
+        assertEquals(6_000, startOfEpisode.windowLength);
+        assertEquals(0, startOfEpisode.selectionStart);
+        assertEquals(1_500, startOfEpisode.selectionEnd);
+
+        SkipSelectionMath.InitialState nearEnd = SkipSelectionMath.initialState(60_000, 59_000, 58_500, 60_000);
+        assertEquals(54_000, nearEnd.windowStart);
+        assertEquals(6_000, nearEnd.windowLength);
+        assertEquals(58_500, nearEnd.selectionStart);
+        assertEquals(60_000, nearEnd.selectionEnd);
+
+        SkipSelectionMath.InitialState shortJingle = SkipSelectionMath.initialState(600_000, -1, 50_000, 50_200);
+        assertEquals(2_000, shortJingle.windowLength);
+        assertEquals(49_100, shortJingle.windowStart);
+        assertEquals(50_000, shortJingle.selectionStart);
+        assertEquals(50_200, shortJingle.selectionEnd);
+
+        SkipSelectionMath.InitialState longJingle = SkipSelectionMath.initialState(600_000, -1, 100_000, 110_000);
+        assertEquals(20_000, longJingle.windowLength);
+        assertEquals(95_000, longJingle.windowStart);
+        assertEquals(100_000, longJingle.selectionStart);
+        assertEquals(110_000, longJingle.selectionEnd);
+
+        SkipSelectionMath.InitialState veryLongJingle = SkipSelectionMath.initialState(600_000, -1, 100_000, 124_000);
+        assertEquals(30_000, veryLongJingle.windowLength);
+        assertEquals(97_000, veryLongJingle.windowStart);
+        assertTrue(veryLongJingle.windowStart <= veryLongJingle.selectionStart);
+        assertTrue(veryLongJingle.windowStart + veryLongJingle.windowLength >= veryLongJingle.selectionEnd);
+
+        SkipSelectionMath.InitialState fallback = SkipSelectionMath.initialState(3_600_000, 120_000, -1, -1);
+        SkipSelectionMath.InitialState defaultState = SkipSelectionMath.initialState(3_600_000, 120_000);
+        assertEquals(defaultState.windowStart, fallback.windowStart);
+        assertEquals(defaultState.windowLength, fallback.windowLength);
+        assertEquals(defaultState.selectionStart, fallback.selectionStart);
+        assertEquals(defaultState.selectionEnd, fallback.selectionEnd);
+        assertEquals(defaultState.cursor, fallback.cursor);
+    }
+
+    @Test
     public void shouldAutoAdvanceWindowGuardsAgainstPannedLeftStorm() {
         assertTrue(SkipSelectionMath.shouldAutoAdvanceWindow(117_950, 118_100, 100_000, 20_000, 300_000));
         assertFalse(SkipSelectionMath.shouldAutoAdvanceWindow(118_100, 118_100, 100_000, 20_000, 300_000));

@@ -51,11 +51,13 @@ public final class SkipResolver {
         if (rule.type != SkipRule.Type.BETWEEN) {
             for (SkipMarkerHit start : distinctHits(rule, hits, SkipMarker.START, episodeDurationMs)) {
                 if (rule.type == SkipRule.Type.FINISH) {
-                    addOccurrence(occurrences, rule, start.timeMs, episodeDurationMs, start.score);
+                    addOccurrence(occurrences, rule, start, null, start.timeMs, episodeDurationMs,
+                            start.score, Float.NaN);
                 } else if (rule.fixedDurationMs > 0) {
                     long end = start.timeMs + Math.min(rule.fixedDurationMs,
                             episodeDurationMs - start.timeMs);
-                    addOccurrence(occurrences, rule, start.timeMs, end, start.score);
+                    addOccurrence(occurrences, rule, start, null, start.timeMs, end,
+                            start.score, Float.NaN);
                 }
             }
             return new Resolution(deduplicateOccurrences(occurrences), detections);
@@ -118,8 +120,8 @@ public final class SkipResolver {
                     openStart = nextStart(rule, openStart, hit.start, episodeDurationMs);
                     continue;
                 } else {
-                    addOccurrence(occurrences, rule, openStart.timeMs, endMs,
-                            Math.min(openStart.score, hit.end.score));
+                    addOccurrence(occurrences, rule, openStart, hit.end, openStart.timeMs, endMs,
+                            openStart.score, hit.end.score);
                     openStart = null;
                     continue;
                 }
@@ -304,7 +306,7 @@ public final class SkipResolver {
             detections.add(detection(rule, start, SkipDetection.Reason.TOO_SHORT));
             return;
         }
-        addOccurrence(occurrences, rule, start.timeMs, endMs, start.score);
+        addOccurrence(occurrences, rule, start, null, start.timeMs, endMs, start.score, Float.NaN);
         detections.add(new SkipDetection(rule.id, SkipMarker.START, start.timeMs, endMs,
                 SkipDetection.Reason.FALLBACK));
     }
@@ -377,8 +379,14 @@ public final class SkipResolver {
         return hit.timeMs;
     }
 
-    private static void addOccurrence(List<SkipOccurrence> result, SkipRule rule, long startMs,
-                                      long endMs, float score) {
+    private static long markerEnd(SkipRule rule, SkipMarkerHit hit) {
+        SkipSample matched = sample(rule, hit.sampleId);
+        return matched != null ? hit.timeMs + matched.durationMs : -1;
+    }
+
+    private static void addOccurrence(List<SkipOccurrence> result, SkipRule rule,
+                                      SkipMarkerHit startHit, SkipMarkerHit endHit,
+                                      long startMs, long endMs, float startScore, float endScore) {
         if (startMs < 0 || endMs <= startMs) {
             return;
         }
@@ -387,7 +395,12 @@ public final class SkipResolver {
                 || (rule.maxDurationMs > 0 && duration > rule.maxDurationMs))) {
             return;
         }
-        result.add(new SkipOccurrence(rule.id, startMs, endMs, score, rule.type));
+        float score = Float.isNaN(endScore) ? startScore : Math.min(startScore, endScore);
+        long startMarkerEndMs = startHit != null ? markerEnd(rule, startHit) : -1;
+        long endMarkerStartMs = endHit != null ? endHit.timeMs : -1;
+        result.add(new SkipOccurrence(rule.id, startMs, endMs, score, startScore, endScore,
+                rule.type, startHit != null ? startHit.sampleId : null,
+                endHit != null ? endHit.sampleId : null, startMarkerEndMs, endMarkerStartMs));
     }
 
     private static long relevantWindowEnd(SkipRule rule, long startMs, long episodeDurationMs) {
