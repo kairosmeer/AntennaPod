@@ -24,6 +24,9 @@ public final class SkipFingerprint {
     private static final int FFT_SIZE = 512;
     private static final int FFT_STAGES = 9;
     private static final float MIN_RMS = 0.004f;
+    private static final int[] COARSE_OFFSETS_4MS = {
+            -4, 4, -8, 8, -12, 12, -16, 16, -20, 20, -24, 24, -28, 28, -32, 32
+    };
     private static final int[] FINE_OFFSETS_2MS = {-2, 2};
     private static final int[] FINE_OFFSETS_1MS = {-1, 1};
     private static final double[] HANN_WINDOW = buildHannWindow();
@@ -200,7 +203,7 @@ public final class SkipFingerprint {
                     target, targetStartMs, effective);
         }
         float candidateGate = coarseCandidateThreshold(compacted.activeFrames, threshold);
-        List<Match> candidates = findMatchesWithThreshold(compacted, sample.frameCount(), sample.durationMs(),
+        List<Match> candidates = findCoarseCandidates(compacted, sample.frameCount(),
                 target, targetStartMs, candidateGate);
         if (candidates.isEmpty()) {
             return Collections.emptyList();
@@ -241,6 +244,57 @@ public final class SkipFingerprint {
         return selectPeaks(matches, sampleDurationMs);
     }
 
+    private static List<Match> findCoarseCandidates(CompactedSample compacted, int sampleFrameCount,
+                                                    AudioFingerprint target, long targetStartMs, float threshold) {
+        int[] targetHashes = target.hashes;
+        int[] targetMinority = buildMinorityTable(targetHashes);
+        int budget = (int) ((1 - threshold) * compacted.activeFrames * 32);
+        List<Match> candidates = new ArrayList<>();
+        int lastFrame = targetHashes.length - sampleFrameCount;
+        float previousScore = -1f;
+        int plateauStart = -1;
+        float plateauScore = -1f;
+        boolean plateauRising = false;
+        for (int start = 0; start <= lastFrame; start++) {
+            if ((start & 63) == 0) {
+                checkCancelled();
+            }
+            float rawScore = scoreAt(compacted, targetHashes, targetMinority, start, budget);
+            float score = rawScore >= threshold ? rawScore : -1f;
+            if (score >= 0f && Float.compare(score, plateauScore) == 0) {
+                continue;
+            }
+            if (plateauStart >= 0 && plateauRising && score < plateauScore) {
+                addPlateauCandidates(candidates, targetStartMs, target.hopMs, plateauStart, start - 1, plateauScore);
+            }
+            if (score >= 0f) {
+                plateauStart = start;
+                plateauScore = score;
+                plateauRising = score > previousScore;
+            } else {
+                plateauStart = -1;
+                plateauScore = -1f;
+                plateauRising = false;
+            }
+            previousScore = score;
+        }
+        if (plateauStart >= 0 && plateauRising) {
+            addPlateauCandidates(candidates, targetStartMs, target.hopMs, plateauStart, lastFrame, plateauScore);
+        }
+        return candidates;
+    }
+
+    private static void addPlateauCandidates(List<Match> candidates, long targetStartMs, int hopMs,
+                                             int plateauStart, int plateauEnd, float score) {
+        if (plateauStart == plateauEnd) {
+            candidates.add(new Match(targetStartMs + (long) plateauStart * hopMs, score));
+            return;
+        }
+        for (int frame = plateauStart + 1; frame <= plateauEnd; frame += 2) {
+            candidates.add(new Match(targetStartMs + (long) frame * hopMs, score));
+        }
+    }
+
     private static List<Match> selectPeaks(List<Match> matches, int sampleDurationMs) {
         if (matches.isEmpty()) {
             return Collections.emptyList();
@@ -278,10 +332,60 @@ public final class SkipFingerprint {
         }
         int baseSampleOffset = (int) (offsetMs * SAMPLES_PER_MS);
         int bestDeltaMs = 0;
-        for (int deltaMs = -16; deltaMs <= 16; deltaMs += 4) {
-            if (deltaMs == 0) {
+        int secondBestDistance = totalBits + 1;
+        int secondBestDeltaMs = 0;
+        boolean hasSecondBest = false;
+        for (int deltaMs : COARSE_OFFSETS_4MS) {
+            int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
+            if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
                 continue;
             }
+            int distance = distanceAtPcm(compacted, targetPcm, sampleOffset, secondBestDistance,
+                    real, imaginary, bands);
+            if (distance < bestDistance) {
+                secondBestDistance = bestDistance;
+                secondBestDeltaMs = bestDeltaMs;
+                hasSecondBest = true;
+                bestDistance = distance;
+                bestDeltaMs = deltaMs;
+                if (bestDistance == 0) {
+                    return new Match(candidate.startMs + bestDeltaMs, 1f);
+                }
+            } else if (distance < secondBestDistance) {
+                secondBestDistance = distance;
+                secondBestDeltaMs = deltaMs;
+                hasSecondBest = true;
+            }
+        }
+        if (bestDeltaMs == -HOP_MS || bestDeltaMs == HOP_MS) {
+            int direction = bestDeltaMs > 0 ? 1 : -1;
+            for (int magnitude = HOP_MS + 4; magnitude <= 2 * HOP_MS; magnitude += 4) {
+                int deltaMs = direction * magnitude;
+                int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
+                if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
+                    continue;
+                }
+                int distance = distanceAtPcm(compacted, targetPcm, sampleOffset, secondBestDistance,
+                        real, imaginary, bands);
+                if (distance < bestDistance) {
+                    secondBestDistance = bestDistance;
+                    secondBestDeltaMs = bestDeltaMs;
+                    hasSecondBest = true;
+                    bestDistance = distance;
+                    bestDeltaMs = deltaMs;
+                    if (bestDistance == 0) {
+                        return new Match(candidate.startMs + bestDeltaMs, 1f);
+                    }
+                } else if (distance < secondBestDistance) {
+                    secondBestDistance = distance;
+                    secondBestDeltaMs = deltaMs;
+                    hasSecondBest = true;
+                }
+            }
+        }
+        int firstCoarse = bestDeltaMs;
+        for (int step : FINE_OFFSETS_2MS) {
+            int deltaMs = firstCoarse + step;
             int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
             if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
                 continue;
@@ -296,20 +400,24 @@ public final class SkipFingerprint {
                 }
             }
         }
-        int coarseBest = bestDeltaMs;
-        for (int step : FINE_OFFSETS_2MS) {
-            int deltaMs = coarseBest + step;
-            int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
-            if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
-                continue;
-            }
-            int distance = distanceAtPcm(compacted, targetPcm, sampleOffset, bestDistance,
-                    real, imaginary, bands);
-            if (distance < bestDistance) {
-                bestDistance = distance;
-                bestDeltaMs = deltaMs;
-                if (bestDistance == 0) {
-                    return new Match(candidate.startMs + bestDeltaMs, 1f);
+        if (hasSecondBest) {
+            for (int step : FINE_OFFSETS_2MS) {
+                int deltaMs = secondBestDeltaMs + step;
+                if (deltaMs == firstCoarse - 2 || deltaMs == firstCoarse + 2) {
+                    continue;
+                }
+                int sampleOffset = baseSampleOffset + deltaMs * SAMPLES_PER_MS;
+                if (sampleOffset < 0 || sampleOffset + requiredSamples > targetPcm.length) {
+                    continue;
+                }
+                int distance = distanceAtPcm(compacted, targetPcm, sampleOffset, bestDistance,
+                        real, imaginary, bands);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestDeltaMs = deltaMs;
+                    if (bestDistance == 0) {
+                        return new Match(candidate.startMs + bestDeltaMs, 1f);
+                    }
                 }
             }
         }

@@ -14,7 +14,7 @@ import java.util.Collections;
 import java.util.List;
 
 final class SkipAnalysisCache {
-    private static final int VERSION = 4;
+    private static final int VERSION = 5;
     static final int DEFAULT_MAX_ENTRIES = 200;
     private final File directory;
     private final int maxEntries;

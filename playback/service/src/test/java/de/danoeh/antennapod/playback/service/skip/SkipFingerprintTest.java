@@ -421,6 +421,122 @@ public class SkipFingerprintTest {
         assertEquals(3_000, matches.get(0).startMs, 32);
     }
 
+    @Test
+    public void recognizesLongRepeatingJingleAtUnalignedPhaseWithoutBarSuppression() {
+        int motifMs = 4_016;
+        float[] motif = steppedAudio(8_000, motifMs, 32, 37);
+        float[] ending = steppedAudio(8_000, 1_500, 32, 91);
+        float[] jingle = new float[8_000 * 16];
+        int filled = 0;
+        while (filled < jingle.length - ending.length) {
+            int copy = Math.min(motif.length, jingle.length - ending.length - filled);
+            System.arraycopy(motif, 0, jingle, filled, copy);
+            filled += copy;
+        }
+        System.arraycopy(ending, 0, jingle, jingle.length - ending.length, ending.length);
+
+        float[] episode = steppedAudio(8_000, 32_000, 32, 53);
+        int trueStartMs = 4_016;
+        System.arraycopy(jingle, 0, episode, trueStartMs * 8, jingle.length);
+
+        AudioFingerprint sample = SkipFingerprint.fromPcm(jingle, 8_000);
+        AudioFingerprint target = SkipFingerprint.fromPcm(episode, 8_000);
+
+        List<SkipFingerprint.Match> coarseOnly = SkipFingerprint.findMatches(sample, target, 0, 0.72f);
+        assertFalse(coarseOnly.isEmpty());
+        for (SkipFingerprint.Match coarseMatch : coarseOnly) {
+            assertTrue("Expected in-phase shifted bar to suppress unaligned true start on coarse grid, got start="
+                            + coarseMatch.startMs + " score=" + coarseMatch.score,
+                    Math.abs(coarseMatch.startMs - trueStartMs) > 1_000);
+        }
+
+        List<SkipFingerprint.Match> refined = SkipFingerprint.findMatchesRefined(
+                sample, target, episode, 0, 0.82f);
+        assertEquals(1, refined.size());
+        assertEquals(trueStartMs, refined.get(0).startMs, 2);
+        assertTrue("Expected refined score >= 0.99, got " + refined.get(0).score,
+                refined.get(0).score >= 0.99f);
+    }
+
+    @Test
+    public void refinesOffByOneHopAndSubFourMillisecondPeaksAccurately() {
+        float[] jingle = steppedAudio(8_000, 600, 40, 23);
+        AudioFingerprint sample = SkipFingerprint.fromPcm(jingle, 8_000);
+        for (int phaseMs = 0; phaseMs < SkipFingerprint.HOP_MS; phaseMs++) {
+            float[] episode = steppedAudio(8_000, 4_000, 40, 71);
+            int startMs = 1_500 + phaseMs;
+            System.arraycopy(jingle, 0, episode, startMs * 8, jingle.length);
+            AudioFingerprint target = SkipFingerprint.fromPcm(episode, 8_000);
+            List<SkipFingerprint.Match> matches = SkipFingerprint.findMatchesRefined(
+                    sample, target, episode, 0, 0.82f);
+            assertEquals("phase=" + phaseMs, 1, matches.size());
+            assertTrue("phase=" + phaseMs + " score=" + matches.get(0).score,
+                    matches.get(0).score >= 0.99f);
+            assertEquals("phase=" + phaseMs, startMs, matches.get(0).startMs, 1);
+        }
+
+        int blockSamples = 256 * 8;
+        int blocks = 8;
+        float[] asymmetric = new float[blockSamples * blocks];
+        for (int block = 0; block < blocks; block++) {
+            float[] soft = steppedAudio(8_000, 96, 1, 100 + block * 2L);
+            float[] loud = steppedAudio(8_000, 32, 1, 101 + block * 2L);
+            int base = block * blockSamples;
+            for (int index = 0; index < soft.length; index++) {
+                asymmetric[base + 64 * 8 + index] = soft[index] * 0.05f;
+            }
+            for (int index = 0; index < loud.length; index++) {
+                asymmetric[base + 160 * 8 + index] = loud[index] * 1.5f;
+            }
+        }
+
+        float[] episode = new float[8_000 * 6];
+        int trueStartMs = 2_006;
+        System.arraycopy(asymmetric, 0, episode, trueStartMs * 8, asymmetric.length);
+        AudioFingerprint asymmetricSample = SkipFingerprint.fromPcm(asymmetric, 8_000);
+        AudioFingerprint asymmetricTarget = SkipFingerprint.fromPcm(episode, 8_000);
+        SkipFingerprint.Match bestCoarse = SkipFingerprint.findBestMatch(asymmetricSample, asymmetricTarget, 0);
+        assertNotNull(bestCoarse);
+        assertTrue("Expected off-by-one-hop coarse peak (>16ms away), got start="
+                        + bestCoarse.startMs + " delta=" + Math.abs(bestCoarse.startMs - trueStartMs),
+                Math.abs(bestCoarse.startMs - trueStartMs) > 16);
+
+        List<SkipFingerprint.Match> refined = SkipFingerprint.findMatchesRefined(
+                asymmetricSample, asymmetricTarget, episode, 0, 0.82f);
+        assertEquals(1, refined.size());
+        assertEquals(trueStartMs, refined.get(0).startMs, 1);
+        assertTrue("Expected refined score >= 0.99, got " + refined.get(0).score,
+                refined.get(0).score >= 0.99f);
+    }
+
+    private static float[] steppedAudio(int rate, int durationMs, int segmentsPerSecond, long seed) {
+        int length = (int) ((long) rate * durationMs / 1_000);
+        float[] result = new float[length];
+        Random random = new Random(seed);
+        int segmentCount = Math.max(1, (int) Math.ceil(durationMs * segmentsPerSecond / 1_000.0)) + 1;
+        double[][] amplitudes = new double[segmentCount][32];
+        double[] phases = new double[32];
+        for (int band = 0; band < 32; band++) {
+            phases[band] = random.nextDouble() * 2 * Math.PI;
+        }
+        for (double[] segment : amplitudes) {
+            for (int band = 0; band < 32; band++) {
+                segment[band] = Math.pow(10, -2 * random.nextDouble());
+            }
+        }
+        for (int index = 0; index < result.length; index++) {
+            double time = index / (double) rate;
+            int segment = Math.min(segmentCount - 1, (int) (time * segmentsPerSecond));
+            double value = 0;
+            for (int band = 0; band < 32; band++) {
+                value += amplitudes[segment][band]
+                        * Math.sin(2 * Math.PI * (140 + band * 109.375) * time + phases[band]);
+            }
+            result[index] = (float) (value / 12);
+        }
+        return result;
+    }
+
     private static float[] audio(int rate, int seconds, long seed) {
         float[] result = new float[rate * seconds];
         Random random = new Random(seed);

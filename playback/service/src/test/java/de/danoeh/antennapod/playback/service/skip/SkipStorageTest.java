@@ -133,7 +133,7 @@ public class SkipStorageTest {
         File legacyFile = new File(new File(root, "skip-analysis"),
                 SkipStorageKey.digest(feedId + "\nlegacy") + ".json");
         try (FileOutputStream output = new FileOutputStream(legacyFile)) {
-            String legacyJson = "{\"version\":4,\"sourceIdentity\":\"source:1:1\",\"rulesRevision\":3,"
+            String legacyJson = "{\"version\":5,\"sourceIdentity\":\"source:1:1\",\"rulesRevision\":3,"
                     + "\"durationMs\":50000,\"coverage\":[[0,50000]],\"hits\":[]}";
             output.write(legacyJson.getBytes(StandardCharsets.UTF_8));
         }
@@ -141,6 +141,24 @@ public class SkipStorageTest {
         assertEquals(50_000, legacy.durationMs);
         assertEquals(50_000, legacy.requestedDurationMs);
         assertFalse(legacy.reachedEof);
+    }
+
+    @Test
+    public void cacheDiscardsStaleVersionFourEntriesCleanly() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        File root = new File(context.getCacheDir(), "skip-stale-v4-test-" + UUID.randomUUID());
+        SkipAnalysisCache cache = new SkipAnalysisCache(root);
+        String feedId = UUID.randomUUID().toString();
+        File staleFile = new File(new File(root, "skip-analysis"),
+                SkipStorageKey.digest(feedId + "\nstale") + ".json");
+        try (FileOutputStream output = new FileOutputStream(staleFile)) {
+            String staleJson = "{\"version\":4,\"sourceIdentity\":\"source:1:1\",\"rulesRevision\":3,"
+                    + "\"durationMs\":50000,\"requestedDurationMs\":50000,\"eof\":true,"
+                    + "\"coverage\":[[0,50000]],\"hits\":[{\"ruleId\":\"r1\",\"sampleId\":\"s1\","
+                    + "\"marker\":\"START\",\"timeMs\":10000,\"score\":0.82}]}";
+            output.write(staleJson.getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(cache.read(feedId, "stale"));
     }
 
     @Test
