@@ -82,6 +82,10 @@ public final class SampleEditorView extends LinearLayout {
     private static final long LOCAL_WAVEFORM_DEBOUNCE_MS = 90;
     private static final long STREAM_WAVEFORM_DEBOUNCE_MS = 180;
     private static final long PREFETCH_SETTLE_DELAY_MS = 220;
+    private static final long DEEP_ZOOM_WINDOW_MS = 4_000;
+    private static final long HIGH_RES_PAD_MAX_MS = 500;
+    private static final int MIN_HIGH_RES_POINTS = 512;
+    private static final int MAX_HIGH_RES_POINTS = 4_096;
     private static final int MAX_CACHED_EPISODES = 4;
     private static final int MAX_CHAINED_WAVEFORM_SEGMENTS = 2;
     private static final int MAX_PREFETCH_CHUNKS = 6;
@@ -121,16 +125,19 @@ public final class SampleEditorView extends LinearLayout {
     private final List<EpisodeInfo> episodes = new ArrayList<>();
     private final Handler waveformHandler = new Handler(Looper.getMainLooper());
     private final Runnable debouncedWaveformLoad = this::loadWaveform;
+    private final Runnable debouncedHighResLoad = this::loadHighResWaveform;
     private final Runnable delayedWaveformPrefetch = this::startWaveformPrefetch;
     private final SkipPlayheadInterpolator playheadInterpolator = new SkipPlayheadInterpolator();
     private final Runnable cursorAnimation = this::onCursorAnimationFrame;
     private Disposable episodesTask;
     private SkipTask waveformTask;
+    private SkipTask highResTask;
     private SkipTask prefetchTask;
     private SkipTask sampleTask;
     private Player mediaPlayer;
     private EpisodeInfo episode;
     private SkipWaveformCache waveformCache;
+    private SkipWaveform highResWaveform;
     private long episodeDuration;
     private long windowStart;
     private long windowLength;
@@ -148,6 +155,7 @@ public final class SampleEditorView extends LinearLayout {
     private boolean keyboardVisible;
     private int fineStep = 100;
     private int waveformGeneration;
+    private int highResGeneration;
     private int prefetchGeneration;
     private int sampleGeneration;
 
@@ -194,6 +202,7 @@ public final class SampleEditorView extends LinearLayout {
             @Override
             public void onStartTrackingTouch(SeekBar seekBar) {
                 scrubberDragging = true;
+                cancelHighResWaveformLoad();
             }
 
             @Override
@@ -263,7 +272,9 @@ public final class SampleEditorView extends LinearLayout {
             if (!isChecked) {
                 return;
             }
-            if (checkedId == R.id.audioSkipStepMedium) {
+            if (checkedId == R.id.audioSkipStepFine) {
+                fineStep = 50;
+            } else if (checkedId == R.id.audioSkipStepMedium) {
                 fineStep = 500;
             } else if (checkedId == R.id.audioSkipStepLarge) {
                 fineStep = 1_000;
@@ -288,8 +299,10 @@ public final class SampleEditorView extends LinearLayout {
             episodesTask = null;
         }
         cancelWaveformLoad();
+        cancelHighResWaveformLoad();
         cancelWaveformPrefetch();
         cancelSampleExtraction();
+        highResWaveform = null;
         releasePreview();
         waveformView.removeCallbacks(cursorAnimation);
         waveformHandler.removeCallbacksAndMessages(null);
@@ -383,8 +396,10 @@ public final class SampleEditorView extends LinearLayout {
     private void selectEpisode(EpisodeInfo value) {
         releasePreview();
         cancelWaveformLoad();
+        cancelHighResWaveformLoad();
         cancelWaveformPrefetch();
         cancelSampleExtraction();
+        highResWaveform = null;
         waveformView.setWaveform(null);
         episode = value;
         waveformCache = cacheForEpisode(value);
@@ -510,12 +525,14 @@ public final class SampleEditorView extends LinearLayout {
             return;
         }
         waveformHandler.removeCallbacks(debouncedWaveformLoad);
+        cancelHighResWaveformLoad();
         cancelWaveformPrefetch();
         applyCachedWaveform(false);
         long end = Math.min(episodeDuration, windowStart + windowLength);
         if (waveformCache != null && waveformCache.missingSpan(windowStart, end, episodeDuration) == null) {
             cancelWaveformLoad();
             updateStreamingCoverageStatus();
+            maybeScheduleHighResWaveformLoad();
             scheduleWaveformPrefetch();
             return;
         }
@@ -532,6 +549,174 @@ public final class SampleEditorView extends LinearLayout {
             waveformTask = null;
         }
         setWaveformLoading(false);
+    }
+
+    static boolean isDeepZoom(long windowLengthMs, int columnCount) {
+        if (windowLengthMs <= 0) {
+            return false;
+        }
+        if (windowLengthMs < DEEP_ZOOM_WINDOW_MS) {
+            return true;
+        }
+        return columnCount > 0 && windowLengthMs < (long) columnCount * SkipWaveformCache.BUCKET_MS;
+    }
+
+    static boolean isHighResAdequate(SkipWaveform candidate, long viewStart, long viewEnd, int columnCount) {
+        if (candidate == null || viewEnd <= viewStart || candidate.maximum.length == 0
+                || candidate.endMs <= candidate.startMs) {
+            return false;
+        }
+        if (candidate.startMs > viewStart || candidate.endMs < viewEnd) {
+            return false;
+        }
+        if (candidate.maximum.length >= MAX_HIGH_RES_POINTS
+                && (candidate.endMs - candidate.startMs) <= (viewEnd - viewStart) * 2L) {
+            return true;
+        }
+        int effectiveColumns = Math.max(1, columnCount);
+        double candidateStepMs = (double) (candidate.endMs - candidate.startMs) / candidate.maximum.length;
+        double columnMs = (double) (viewEnd - viewStart) / effectiveColumns;
+        return candidateStepMs <= columnMs * 1.1;
+    }
+
+    static int highResPointCount(long requestStartMs, long requestEndMs, long viewLengthMs, int columnCount) {
+        long requestSpan = Math.max(1, requestEndMs - requestStartMs);
+        long effectiveView = Math.max(1, viewLengthMs);
+        int effectiveColumns = Math.max(MIN_HIGH_RES_POINTS / 2, columnCount);
+        double pointsPerMs = (effectiveColumns * 2.0) / effectiveView;
+        int points = (int) Math.ceil(requestSpan * pointsPerMs);
+        return Math.max(MIN_HIGH_RES_POINTS, Math.min(MAX_HIGH_RES_POINTS, points));
+    }
+
+    private void cancelHighResWaveformLoad() {
+        waveformHandler.removeCallbacks(debouncedHighResLoad);
+        highResGeneration++;
+        if (highResTask != null) {
+            highResTask.cancel();
+            highResTask = null;
+        }
+    }
+
+    private boolean showHighResIfAdequate() {
+        if (episode == null || highResWaveform == null) {
+            return false;
+        }
+        long end = Math.min(episodeDuration, windowStart + windowLength);
+        int columns = waveformView.estimatedColumnCount();
+        if (end <= windowStart || !isDeepZoom(windowLength, columns)) {
+            return false;
+        }
+        if (isHighResAdequate(highResWaveform, windowStart, end, columns)) {
+            waveformView.setWaveform(highResWaveform);
+            return true;
+        }
+        return false;
+    }
+
+    private void maybeScheduleHighResWaveformLoad() {
+        if (episode == null || destroyed || waveformLoading || sampleTask != null
+                || scrubberDragging || waveformView.isViewportInteracting()) {
+            return;
+        }
+        long end = Math.min(episodeDuration, windowStart + windowLength);
+        if (end <= windowStart) {
+            return;
+        }
+        int columns = waveformView.estimatedColumnCount();
+        if (!isDeepZoom(windowLength, columns)) {
+            cancelHighResWaveformLoad();
+            highResWaveform = null;
+            return;
+        }
+        if (showHighResIfAdequate()) {
+            return;
+        }
+        boolean streaming = SkipStreamingSource.isStreaming(episode.uri);
+        if (streaming && !SkipStreamingSource.isAvailable(episode.uri)) {
+            return;
+        }
+        waveformHandler.removeCallbacks(debouncedHighResLoad);
+        long delayMs = streaming ? STREAM_WAVEFORM_DEBOUNCE_MS : LOCAL_WAVEFORM_DEBOUNCE_MS;
+        waveformHandler.postDelayed(debouncedHighResLoad, delayMs);
+    }
+
+    private void loadHighResWaveform() {
+        if (episode == null || destroyed || waveformLoading || sampleTask != null
+                || scrubberDragging || waveformView.isViewportInteracting()) {
+            return;
+        }
+        long viewStart = windowStart;
+        long viewEnd = Math.min(episodeDuration, windowStart + windowLength);
+        if (viewEnd <= viewStart) {
+            return;
+        }
+        int columns = waveformView.estimatedColumnCount();
+        if (!isDeepZoom(windowLength, columns) || showHighResIfAdequate()) {
+            return;
+        }
+        boolean streaming = SkipStreamingSource.isStreaming(episode.uri);
+        if (streaming && !SkipStreamingSource.isAvailable(episode.uri)) {
+            return;
+        }
+        long pad = Math.min(windowLength / 4, HIGH_RES_PAD_MAX_MS);
+        long requestStart = Math.max(0, viewStart - pad);
+        long requestEnd = Math.min(episodeDuration, viewEnd + pad);
+        if (requestEnd - requestStart < 100) {
+            return;
+        }
+        boolean allowNetworkFetch = !streaming || !isStreamingPreviewActive();
+        int points = highResPointCount(requestStart, requestEnd, viewEnd - viewStart, columns);
+        if (highResTask != null) {
+            highResTask.cancel();
+            highResTask = null;
+        }
+        final int generation = ++highResGeneration;
+        final SkipWaveformCache targetCache = waveformCache;
+        highResTask = manager.extractWaveform(episode.uri, requestStart, requestEnd,
+                resolveFocusMs(requestStart, requestEnd), points, SkipPriority.HIGH, allowNetworkFetch,
+                new SkipWaveformCallback() {
+                    @Override
+                    public void onSuccess(SkipWaveform waveform) {
+                        post(() -> {
+                            if (destroyed || generation != highResGeneration) {
+                                return;
+                            }
+                            highResTask = null;
+                            if (episode == null) {
+                                return;
+                            }
+                            long currentEnd = Math.min(episodeDuration, windowStart + windowLength);
+                            boolean wasCovered = targetCache != null
+                                    && targetCache.isCovered(windowStart, currentEnd);
+                            if (targetCache != null) {
+                                targetCache.put(waveform, true);
+                            }
+                            int currentColumns = waveformView.estimatedColumnCount();
+                            boolean adequate = isHighResAdequate(waveform, windowStart, currentEnd, currentColumns);
+                            boolean boundaryCover = waveform.startMs <= windowStart + SkipWaveformCache.BUCKET_MS
+                                    && waveform.endMs >= currentEnd - SkipWaveformCache.BUCKET_MS
+                                    && (!streaming || !wasCovered);
+                            if (adequate || boundaryCover) {
+                                highResWaveform = waveform;
+                                if (!scrubberDragging && !waveformView.isViewportInteracting()) {
+                                    waveformView.setWaveform(waveform);
+                                }
+                            }
+                            scheduleWaveformPrefetch();
+                        });
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        post(() -> {
+                            if (destroyed || generation != highResGeneration) {
+                                return;
+                            }
+                            highResTask = null;
+                            scheduleWaveformPrefetch();
+                        });
+                    }
+                });
     }
 
     private void cancelWaveformPrefetch() {
@@ -560,8 +745,8 @@ public final class SampleEditorView extends LinearLayout {
     }
 
     private void startWaveformPrefetch() {
-        if (episode == null || destroyed || waveformCache == null || waveformLoading || sampleTask != null
-                || scrubberDragging || waveformView.isInteracting()) {
+        if (episode == null || destroyed || waveformCache == null || waveformLoading || highResTask != null
+                || sampleTask != null || scrubberDragging || waveformView.isInteracting()) {
             return;
         }
         boolean streaming = SkipStreamingSource.isStreaming(episode.uri);
@@ -588,7 +773,7 @@ public final class SampleEditorView extends LinearLayout {
 
     private void prefetchWaveformSegment(SkipWaveformCache.Range segment, int generation,
                                          int remainingChunks, boolean streaming) {
-        if (episode == null || destroyed || generation != prefetchGeneration
+        if (episode == null || destroyed || generation != prefetchGeneration || highResTask != null
                 || waveformLoading || sampleTask != null || scrubberDragging || waveformView.isInteracting()) {
             return;
         }
@@ -652,6 +837,7 @@ public final class SampleEditorView extends LinearLayout {
             return;
         }
         cancelWaveformPrefetch();
+        cancelHighResWaveformLoad();
         final int generation = ++waveformGeneration;
         if (waveformTask != null) {
             waveformTask.cancel();
@@ -663,6 +849,9 @@ public final class SampleEditorView extends LinearLayout {
             setWaveformLoading(false);
             return;
         }
+        if (!isDeepZoom(windowLength, waveformView.estimatedColumnCount())) {
+            highResWaveform = null;
+        }
         applyCachedWaveform(false);
         SkipWaveformCache.Range missing = waveformCache != null
                 ? waveformCache.missingSpan(start, end, episodeDuration)
@@ -670,6 +859,7 @@ public final class SampleEditorView extends LinearLayout {
         if (missing == null) {
             setWaveformLoading(false);
             updateStreamingCoverageStatus();
+            maybeScheduleHighResWaveformLoad();
             scheduleWaveformPrefetch();
             return;
         }
@@ -731,6 +921,7 @@ public final class SampleEditorView extends LinearLayout {
                                 setWaveformLoading(false);
                                 updateStreamingCoverageStatus();
                                 if (fullSegment) {
+                                    maybeScheduleHighResWaveformLoad();
                                     scheduleWaveformPrefetch();
                                 }
                             } else {
@@ -892,6 +1083,7 @@ public final class SampleEditorView extends LinearLayout {
             setStatus(R.string.audio_skip_stream_sample_download_required, true);
             return;
         }
+        cancelHighResWaveformLoad();
         cancelWaveformPrefetch();
         cancelSampleExtraction();
         setStatus("", false);
@@ -952,6 +1144,7 @@ public final class SampleEditorView extends LinearLayout {
             return;
         }
         if (SkipStreamingSource.isStreaming(episode.uri)) {
+            cancelHighResWaveformLoad();
             cancelWaveformPrefetch();
         }
         playbackRequested = true;
@@ -1058,6 +1251,7 @@ public final class SampleEditorView extends LinearLayout {
         updateCursorDisplay();
         if (!destroyed && episode != null && SkipStreamingSource.isStreaming(episode.uri)
                 && !waveformLoading && sampleTask == null) {
+            maybeScheduleHighResWaveformLoad();
             scheduleWaveformPrefetch();
         }
     }
@@ -1304,7 +1498,12 @@ public final class SampleEditorView extends LinearLayout {
         waveformView.invalidate();
     }
 
+    SkipWaveform getDisplayedWaveform() {
+        return waveformView.getWaveform();
+    }
+
     void stopPlayback() {
+        cancelHighResWaveformLoad();
         cancelWaveformPrefetch();
         releasePreview();
     }
@@ -1313,6 +1512,7 @@ public final class SampleEditorView extends LinearLayout {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         if (visibility != VISIBLE && !destroyed) {
+            cancelHighResWaveformLoad();
             cancelWaveformPrefetch();
             releasePreview();
         }
@@ -1404,15 +1604,15 @@ public final class SampleEditorView extends LinearLayout {
         private static final long EDGE_PAN_MAX_ELAPSED_MS = 100;
         private static final long EDGE_PAN_WINDOW_DIVISOR_MS = 750;
 
-        private final Paint waveformPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint selectedWaveformPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint waveformPaint = new Paint();
+        private final Paint selectedWaveformPaint = new Paint();
         private final Paint selectionPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint handleGripPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint cursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint rulerTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint rulerLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint baselinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint baselinePaint = new Paint();
         private final Paint calloutBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint calloutTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF tempRect = new RectF();
@@ -1426,7 +1626,8 @@ public final class SampleEditorView extends LinearLayout {
         private final float rulerMinGap;
         private final float rulerLabelGap;
         private final float stepPx;
-        private final float minHalfBar;
+        private final int hairlineStrokePx;
+        private final boolean hairlineOddStroke;
         private final float barInset;
         private final float barAmplitudePad;
         private final float handleVisibleMargin;
@@ -1501,10 +1702,11 @@ public final class SampleEditorView extends LinearLayout {
             rulerEdgePad = dpFloat(4f);
             rulerMinGap = dpFloat(48f);
             rulerLabelGap = dpFloat(6f);
-            stepPx = dpFloat(3.4f);
-            minHalfBar = dpFloat(1.2f);
+            stepPx = Math.max(2f, Math.round(dpFloat(1f)));
+            hairlineStrokePx = Math.max(1, Math.round(stepPx * 0.5f));
+            hairlineOddStroke = (hairlineStrokePx & 1) != 0;
             barInset = dpFloat(4f);
-            barAmplitudePad = dpFloat(8f);
+            barAmplitudePad = dpFloat(6f);
             handleVisibleMargin = dpFloat(12f);
             handleHitRadius = dpFloat(30f);
             handleInactiveLineHalf = dpFloat(1.25f);
@@ -1527,15 +1729,17 @@ public final class SampleEditorView extends LinearLayout {
             calloutRadius = (calloutBottom - calloutTop) / 2f;
             edgeMargin = dpFloat(16f);
 
-            waveformPaint.setColor(ColorUtils.setAlphaComponent(onSurfaceVariant, 165));
-            waveformPaint.setStrokeCap(Paint.Cap.ROUND);
-            waveformPaint.setStrokeWidth(dpFloat(2.2f));
+            waveformPaint.setAntiAlias(false);
+            waveformPaint.setColor(ColorUtils.setAlphaComponent(onSurfaceVariant, 200));
+            waveformPaint.setStrokeCap(Paint.Cap.BUTT);
+            waveformPaint.setStrokeWidth(hairlineStrokePx);
 
-            selectedWaveformPaint.setColor(primary);
-            selectedWaveformPaint.setStrokeCap(Paint.Cap.ROUND);
-            selectedWaveformPaint.setStrokeWidth(dpFloat(2.4f));
+            selectedWaveformPaint.setAntiAlias(false);
+            selectedWaveformPaint.setColor(ColorUtils.setAlphaComponent(primary, 255));
+            selectedWaveformPaint.setStrokeCap(Paint.Cap.BUTT);
+            selectedWaveformPaint.setStrokeWidth(hairlineStrokePx);
 
-            selectionPaint.setColor(ColorUtils.setAlphaComponent(primaryContainer, 185));
+            selectionPaint.setColor(ColorUtils.setAlphaComponent(primaryContainer, 125));
 
             handlePaint.setColor(primary);
             handleGripPaint.setColor(onPrimary);
@@ -1552,8 +1756,9 @@ public final class SampleEditorView extends LinearLayout {
             rulerLinePaint.setColor(ColorUtils.setAlphaComponent(onSurfaceVariant, 65));
             rulerLinePaint.setStrokeWidth(dpFloat(1f));
 
-            baselinePaint.setColor(ColorUtils.setAlphaComponent(onSurfaceVariant, 55));
-            baselinePaint.setStrokeWidth(dpFloat(1f));
+            baselinePaint.setAntiAlias(false);
+            baselinePaint.setColor(ColorUtils.setAlphaComponent(onSurfaceVariant, 65));
+            baselinePaint.setStrokeWidth(1f);
 
             calloutBgPaint.setColor(primary);
             calloutTextPaint.setColor(onPrimary);
@@ -1570,6 +1775,7 @@ public final class SampleEditorView extends LinearLayout {
                         public boolean onScaleBegin(ScaleGestureDetector detector) {
                             scaling = true;
                             mode = MODE_NONE;
+                            cancelHighResWaveformLoad();
                             return true;
                         }
 
@@ -1604,6 +1810,18 @@ public final class SampleEditorView extends LinearLayout {
 
         boolean isInteracting() {
             return mode != MODE_NONE || scaling;
+        }
+
+        boolean isViewportInteracting() {
+            return mode == MODE_PAN || scaling || edgePanned;
+        }
+
+        int estimatedColumnCount() {
+            int width = getWidth();
+            if (width <= 0) {
+                return 0;
+            }
+            return Math.max(1, (int) Math.ceil(width / stepPx));
         }
 
         SkipWaveform getWaveform() {
@@ -1645,6 +1863,9 @@ public final class SampleEditorView extends LinearLayout {
             barsDirty = true;
             layerDirty = true;
             releaseCachedLayer();
+            if (width > 0 && oldWidth == 0 && episode != null) {
+                maybeScheduleHighResWaveformLoad();
+            }
         }
 
         @Override
@@ -1734,7 +1955,6 @@ public final class SampleEditorView extends LinearLayout {
 
         private void drawStaticLayer(Canvas canvas, float width, float height, float waveTop, float centerY) {
             drawRuler(canvas, width);
-            canvas.drawLine(0, centerY, width, centerY, baselinePaint);
 
             float left = positionX(start);
             float right = positionX(end);
@@ -1743,6 +1963,9 @@ public final class SampleEditorView extends LinearLayout {
             if (visibleRight > visibleLeft) {
                 canvas.drawRect(visibleLeft, waveTop, visibleRight, height, selectionPaint);
             }
+
+            float baselineY = (float) Math.floor(centerY) + 0.5f;
+            canvas.drawLine(0, baselineY, width, baselineY, baselinePaint);
             drawCachedWaveformBars(canvas);
         }
 
@@ -1813,6 +2036,7 @@ public final class SampleEditorView extends LinearLayout {
             float halfAmplitude = (waveHeight / 2f) - barAmplitudePad;
             float minTop = waveTop + barInset;
             float maxBottom = waveTop + waveHeight - barInset;
+            float baselineY = (float) Math.floor(centerY) + 0.5f;
             long waveDuration = current.endMs - current.startMs;
             int pointCount = current.maximum.length;
             float visibleStart = Math.max(0, positionX(current.startMs));
@@ -1841,12 +2065,17 @@ public final class SampleEditorView extends LinearLayout {
                         minAmp = low;
                     }
                 }
+                float upper = maxAmp * halfAmplitude;
+                float lower = -minAmp * halfAmplitude;
+                if (upper < 0.5f && lower < 0.5f) {
+                    continue;
+                }
+                float drawX = hairlineOddStroke ? (float) Math.floor(x) + 0.5f : Math.round(x);
                 int coordOffset = barCount * 4;
-                barLines[coordOffset] = x;
-                barLines[coordOffset + 1] = Math.max(minTop, centerY - Math.max(minHalfBar, maxAmp * halfAmplitude));
-                barLines[coordOffset + 2] = x;
-                barLines[coordOffset + 3] = Math.min(maxBottom,
-                        centerY + Math.max(minHalfBar, -minAmp * halfAmplitude));
+                barLines[coordOffset] = drawX;
+                barLines[coordOffset + 1] = Math.max(minTop, (float) Math.floor(baselineY - upper));
+                barLines[coordOffset + 2] = drawX;
+                barLines[coordOffset + 3] = Math.min(maxBottom, (float) Math.ceil(baselineY + lower));
                 barMidTimes[barCount] = (timeStart + timeEnd) / 2;
                 barCount++;
             }

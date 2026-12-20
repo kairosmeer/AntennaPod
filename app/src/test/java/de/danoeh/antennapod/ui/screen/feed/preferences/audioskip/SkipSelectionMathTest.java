@@ -21,12 +21,12 @@ public class SkipSelectionMathTest {
 
     @Test
     public void initialStateClampsNearStartOfEpisode() {
-        SkipSelectionMath.InitialState state = SkipSelectionMath.initialState(60_000, 200);
+        SkipSelectionMath.InitialState state = SkipSelectionMath.initialState(60_000, 100);
 
         assertEquals(0, state.windowStart);
         assertEquals(0, state.selectionStart);
-        assertEquals(250, state.selectionEnd);
-        assertEquals(200, state.cursor);
+        assertEquals(150, state.selectionEnd);
+        assertEquals(100, state.cursor);
     }
 
     @Test
@@ -67,9 +67,9 @@ public class SkipSelectionMathTest {
 
     @Test
     public void nudgeRespectsMinimumAndMaximumSelectionDuration() {
-        assertEquals(19_750, SkipSelectionMath.nudgeStart(5_000, 18_000, 20_000, 60_000));
+        assertEquals(19_850, SkipSelectionMath.nudgeStart(5_000, 18_000, 20_000, 60_000));
         assertEquals(10_000, SkipSelectionMath.nudgeStart(-20_000, 20_000, 40_000, 60_000));
-        assertEquals(20_250, SkipSelectionMath.nudgeEnd(-5_000, 20_000, 22_000, 60_000));
+        assertEquals(20_150, SkipSelectionMath.nudgeEnd(-5_000, 20_000, 22_000, 60_000));
         assertEquals(50_000, SkipSelectionMath.nudgeEnd(20_000, 20_000, 45_000, 60_000));
     }
 
@@ -82,7 +82,8 @@ public class SkipSelectionMathTest {
         assertEquals(107_500, zoomedIn.startMs);
 
         SkipSelectionMath.WindowRange minZoom = SkipSelectionMath.zoomWindow(
-                100_000, 2_500, 101_000, 4.0, 300_000);
+                100_000, 1_000, 100_500, 4.0, 300_000);
+        assertEquals(500, SkipSelectionMath.MIN_WINDOW_MS);
         assertEquals(SkipSelectionMath.MIN_WINDOW_MS, minZoom.lengthMs);
 
         SkipSelectionMath.WindowRange maxZoom = SkipSelectionMath.zoomWindow(
@@ -99,6 +100,10 @@ public class SkipSelectionMathTest {
 
     @Test
     public void rulerStepsAndFormattingCoverZoomScales() {
+        assertEquals(100, SkipSelectionMath.rulerStepMs(500));
+        assertEquals(100, SkipSelectionMath.rulerStepMs(800));
+        assertEquals(200, SkipSelectionMath.rulerStepMs(1_000));
+        assertEquals(200, SkipSelectionMath.rulerStepMs(1_500));
         assertEquals(500, SkipSelectionMath.rulerStepMs(2_000));
         assertEquals(1_000, SkipSelectionMath.rulerStepMs(8_000));
         assertEquals(5_000, SkipSelectionMath.rulerStepMs(20_000));
@@ -107,8 +112,12 @@ public class SkipSelectionMathTest {
 
         assertEquals("04:12", SkipSelectionMath.formatShortTime(252_345));
         assertEquals("1:04:12", SkipSelectionMath.formatShortTime(3_852_000));
+        assertEquals("00:02.1", SkipSelectionMath.formatRulerTime(2_100, 100));
+        assertEquals("00:02.2", SkipSelectionMath.formatRulerTime(2_200, 200));
         assertEquals("00:02.5", SkipSelectionMath.formatRulerTime(2_500, 500));
+        assertEquals("00:02", SkipSelectionMath.formatRulerTime(2_000, 100));
         assertEquals("00:02", SkipSelectionMath.formatRulerTime(2_000, 500));
+        assertEquals("0.5s", SkipSelectionMath.formatCompactDuration(500));
         assertEquals("3.2s", SkipSelectionMath.formatCompactDuration(3_200));
         assertEquals("20s", SkipSelectionMath.formatCompactDuration(20_000));
         assertEquals("1m 30s", SkipSelectionMath.formatCompactDuration(90_000));

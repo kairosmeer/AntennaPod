@@ -10,7 +10,10 @@ public final class SkipFingerprint {
     public static final int SAMPLE_RATE = 8_000;
     public static final int FRAME_MS = 64;
     public static final int HOP_MS = 32;
-    static final int MIN_AUDIBLE_FRAMES = 5;
+    static final int MIN_AUDIBLE_FRAMES = 3;
+    private static final int ULTRA_SHORT_SAMPLE_FRAMES = 5;
+    private static final float ULTRA_SHORT_SAMPLE_THRESHOLD = 0.90f;
+    private static final float ULTRA_SHORT_COARSE_CANDIDATE_THRESHOLD = 0.78f;
     private static final int SHORT_SAMPLE_FRAMES = 10;
     private static final float SHORT_SAMPLE_THRESHOLD = 0.86f;
     private static final float COARSE_CANDIDATE_THRESHOLD = 0.72f;
@@ -137,8 +140,17 @@ public final class SkipFingerprint {
     }
 
     static float effectiveThreshold(int activeFrames, float baseThreshold) {
+        if (activeFrames < ULTRA_SHORT_SAMPLE_FRAMES) {
+            return Math.max(baseThreshold, ULTRA_SHORT_SAMPLE_THRESHOLD);
+        }
         return activeFrames < SHORT_SAMPLE_FRAMES
                 ? Math.max(baseThreshold, SHORT_SAMPLE_THRESHOLD) : baseThreshold;
+    }
+
+    static float coarseCandidateThreshold(int activeFrames, float baseThreshold) {
+        float gate = activeFrames < ULTRA_SHORT_SAMPLE_FRAMES
+                ? ULTRA_SHORT_COARSE_CANDIDATE_THRESHOLD : COARSE_CANDIDATE_THRESHOLD;
+        return Math.min(effectiveThreshold(activeFrames, baseThreshold), gate);
     }
 
     public static float similarity(AudioFingerprint first, AudioFingerprint second) {
@@ -187,7 +199,7 @@ public final class SkipFingerprint {
             return findMatchesWithThreshold(compacted, sample.frameCount(), sample.durationMs(),
                     target, targetStartMs, effective);
         }
-        float candidateGate = Math.min(threshold, COARSE_CANDIDATE_THRESHOLD);
+        float candidateGate = coarseCandidateThreshold(compacted.activeFrames, threshold);
         List<Match> candidates = findMatchesWithThreshold(compacted, sample.frameCount(), sample.durationMs(),
                 target, targetStartMs, candidateGate);
         if (candidates.isEmpty()) {

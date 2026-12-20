@@ -15,7 +15,7 @@ public final class SkipSample {
 
     public SkipSample(String id, SkipMarker marker, long durationMs, long markerOffsetMs,
                       long sourcePositionMs, AudioFingerprint fingerprint) {
-        if (id == null || id.isEmpty() || marker == null || durationMs < 250 || durationMs > 30_000
+        if (id == null || id.isEmpty() || marker == null || durationMs < 150 || durationMs > 30_000
                 || markerOffsetMs < 0 || markerOffsetMs > durationMs || sourcePositionMs < -1
                 || fingerprint == null) {
             throw new IllegalArgumentException("Invalid skip sample");

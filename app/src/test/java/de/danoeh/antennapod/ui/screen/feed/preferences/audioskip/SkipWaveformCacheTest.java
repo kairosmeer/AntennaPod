@@ -222,6 +222,35 @@ public class SkipWaveformCacheTest {
         assertTrue(cache.isCovered(70_000, 90_000));
     }
 
+    @Test
+    public void subTwentyMillisecondPutMergesPeaksWithinSameBucketAndReplacesCoarseValues() {
+        SkipWaveformCache cache = new SkipWaveformCache();
+        cache.put(constantWaveform(0, 1_000, 20, -0.8f, 0.85f), true);
+
+        int points = 250;
+        float[] minimum = new float[points];
+        float[] maximum = new float[points];
+        Arrays.fill(minimum, -0.02f);
+        Arrays.fill(maximum, 0.02f);
+        minimum[0] = -0.10f;
+        maximum[0] = 0.12f;
+        minimum[1] = -0.65f;
+        maximum[1] = 0.72f;
+        for (int index = 5; index < 10; index++) {
+            minimum[index] = -0.05f;
+            maximum[index] = 0.04f;
+        }
+        cache.put(new SkipWaveform(0, 1_000, minimum, maximum), true);
+
+        SkipWaveform sliced = cache.slice(0, 1_000);
+        assertNotNull(sliced);
+        assertEquals(50, sliced.maximum.length);
+        assertEquals(-0.65f, sliced.minimum[0], 0.0001f);
+        assertEquals(0.72f, sliced.maximum[0], 0.0001f);
+        assertEquals(-0.05f, sliced.minimum[1], 0.0001f);
+        assertEquals(0.04f, sliced.maximum[1], 0.0001f);
+    }
+
     private static SkipWaveform constantWaveform(long startMs, long endMs, int points, float min, float max) {
         float[] minimum = new float[points];
         float[] maximum = new float[points];

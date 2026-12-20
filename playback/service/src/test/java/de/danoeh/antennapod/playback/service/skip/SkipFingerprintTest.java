@@ -165,7 +165,9 @@ public class SkipFingerprintTest {
     public void loudBriefBurstPassesPcmEnergyButHasTooFewAudibleFrames() {
         float[] reference = new float[8_000 * 4];
         float[] audible = audio(8_000, 1, 17);
-        System.arraycopy(audible, 0, reference, 8_000, 400);
+        for (int index = 0; index < 190; index++) {
+            reference[8_000 + index] = audible[index] * 2f;
+        }
         assertTrue(SkipFingerprint.isUsable(reference));
         AudioFingerprint fingerprint = SkipFingerprint.fromPcm(reference, 8_000);
         assertFalse(SkipFingerprint.isUsable(fingerprint));
@@ -258,6 +260,63 @@ public class SkipFingerprintTest {
         float[] silence = new float[8_000 * 6];
         assertTrue(SkipFingerprint.findMatchesRefined(
                 sample, SkipFingerprint.fromPcm(silence, 8_000), silence, 0, 0.82f).isEmpty());
+    }
+
+    @Test
+    public void recognizesOneHundredFiftyMillisecondJingleAcrossPhasesWithoutMatchingUnrelatedAudio() {
+        float[] jingle = Arrays.copyOf(audio(8_000, 1, 17), 1_200);
+        assertTrue(SkipFingerprint.isUsable(jingle));
+        AudioFingerprint sample = SkipFingerprint.fromPcm(jingle, 8_000);
+        assertEquals(3, sample.frameCount());
+        assertTrue(SkipFingerprint.isUsable(sample));
+
+        for (int phaseMs = 0; phaseMs < SkipFingerprint.HOP_MS; phaseMs++) {
+            float[] episode = audio(8_000, 6, 53);
+            int startMs = 2_000 + phaseMs;
+            System.arraycopy(jingle, 0, episode, startMs * 8, jingle.length);
+            AudioFingerprint target = SkipFingerprint.fromPcm(episode, 8_000);
+            List<SkipFingerprint.Match> matches = SkipFingerprint.findMatchesRefined(
+                    sample, target, episode, 0, 0.82f);
+            assertEquals("phase=" + phaseMs, 1, matches.size());
+            assertTrue("phase=" + phaseMs + " score=" + matches.get(0).score,
+                    matches.get(0).score >= 0.99f);
+            assertEquals("phase=" + phaseMs, startMs, matches.get(0).startMs, 8);
+        }
+
+        for (long seed : new long[] {91, 107, 211}) {
+            float[] unrelated = audio(8_000, 12, seed);
+            AudioFingerprint unrelatedTarget = SkipFingerprint.fromPcm(unrelated, 8_000);
+            assertTrue(SkipFingerprint.findMatchesRefined(
+                    sample, unrelatedTarget, unrelated, 0, 0.82f).isEmpty());
+        }
+        float[] silence = new float[8_000 * 6];
+        assertTrue(SkipFingerprint.findMatchesRefined(
+                sample, SkipFingerprint.fromPcm(silence, 8_000), silence, 0, 0.82f).isEmpty());
+    }
+
+    @Test
+    public void appliesUltraShortThresholdAndCoarseGateTiers() {
+        assertEquals(0.90f, SkipFingerprint.effectiveThreshold(3, 0.82f), 0.0001f);
+        assertEquals(0.90f, SkipFingerprint.effectiveThreshold(4, 0.82f), 0.0001f);
+        assertEquals(0.86f, SkipFingerprint.effectiveThreshold(5, 0.82f), 0.0001f);
+        assertEquals(0.86f, SkipFingerprint.effectiveThreshold(9, 0.82f), 0.0001f);
+        assertEquals(0.82f, SkipFingerprint.effectiveThreshold(10, 0.82f), 0.0001f);
+        assertEquals(0.95f, SkipFingerprint.effectiveThreshold(3, 0.95f), 0.0001f);
+
+        assertEquals(0.78f, SkipFingerprint.coarseCandidateThreshold(3, 0.82f), 0.0001f);
+        assertEquals(0.78f, SkipFingerprint.coarseCandidateThreshold(4, 0.82f), 0.0001f);
+        assertEquals(0.72f, SkipFingerprint.coarseCandidateThreshold(5, 0.82f), 0.0001f);
+        assertEquals(0.72f, SkipFingerprint.coarseCandidateThreshold(10, 0.82f), 0.0001f);
+
+        int balanced = 0x55555555;
+        AudioFingerprint ultraShort = new AudioFingerprint(8_000, 64, 32,
+                new int[] {balanced, balanced, balanced});
+        AudioFingerprint belowUltraShort = new AudioFingerprint(8_000, 64, 32,
+                new int[] {balanced ^ 0x0000000f, balanced ^ 0x0000000f, balanced ^ 0x0000000f});
+        AudioFingerprint aboveUltraShort = new AudioFingerprint(8_000, 64, 32,
+                new int[] {balanced ^ 0x00000007, balanced ^ 0x00000007, balanced ^ 0x00000007});
+        assertTrue(SkipFingerprint.findMatches(ultraShort, belowUltraShort, 0, 0.82f).isEmpty());
+        assertEquals(1, SkipFingerprint.findMatches(ultraShort, aboveUltraShort, 0, 0.82f).size());
     }
 
     private static int[] referenceFromPcm(float[] samples) {

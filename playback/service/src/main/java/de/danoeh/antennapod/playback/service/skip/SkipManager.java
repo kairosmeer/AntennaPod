@@ -1599,8 +1599,8 @@ public final class SkipManager {
 
     private static void validateRange(long startMs, long endMs) {
         if (startMs < 0 || endMs > Long.MAX_VALUE / 1_000 || endMs <= startMs
-                || endMs - startMs < 250 || endMs - startMs > 30_000) {
-            throw new IllegalArgumentException("Audio range must be between 250ms and 30s");
+                || endMs - startMs < 150 || endMs - startMs > 30_000) {
+            throw new IllegalArgumentException("Audio range must be between 150ms and 30s");
         }
     }
 

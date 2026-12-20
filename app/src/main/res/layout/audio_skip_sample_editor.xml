@@ -375,15 +375,30 @@
                     app:singleSelection="true">
 
                     <com.google.android.material.button.MaterialButton
+                        android:id="@+id/audioSkipStepFine"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:maxLines="1"
+                        android:minWidth="48dp"
+                        android:minHeight="36dp"
+                        android:paddingHorizontal="8dp"
+                        android:text="@string/audio_skip_step_50ms"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/audioSkipStepSmall"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
                         android:layout_height="36dp"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
+                        android:maxLines="1"
                         android:minWidth="48dp"
                         android:minHeight="36dp"
-                        android:paddingHorizontal="10dp"
+                        android:paddingHorizontal="8dp"
                         android:text="@string/audio_skip_step_0_1s"
                         android:textSize="12sp" />
 
@@ -394,9 +409,10 @@
                         android:layout_height="36dp"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
+                        android:maxLines="1"
                         android:minWidth="48dp"
                         android:minHeight="36dp"
-                        android:paddingHorizontal="10dp"
+                        android:paddingHorizontal="8dp"
                         android:text="@string/audio_skip_step_0_5s"
                         android:textSize="12sp" />
 
@@ -407,9 +423,10 @@
                         android:layout_height="36dp"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
+                        android:maxLines="1"
                         android:minWidth="48dp"
                         android:minHeight="36dp"
-                        android:paddingHorizontal="10dp"
+                        android:paddingHorizontal="8dp"
                         android:text="@string/audio_skip_step_1s"
                         android:textSize="12sp" />
 

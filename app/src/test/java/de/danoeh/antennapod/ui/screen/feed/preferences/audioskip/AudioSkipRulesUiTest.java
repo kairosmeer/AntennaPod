@@ -8,6 +8,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.LinearLayout;
 import androidx.test.core.app.ApplicationProvider;
+import com.google.android.material.button.MaterialButtonToggleGroup;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -20,6 +21,7 @@ import de.danoeh.antennapod.playback.service.skip.AudioFingerprint;
 import de.danoeh.antennapod.playback.service.skip.SkipMarker;
 import de.danoeh.antennapod.playback.service.skip.SkipRule;
 import de.danoeh.antennapod.playback.service.skip.SkipSample;
+import de.danoeh.antennapod.playback.service.skip.SkipWaveform;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -53,7 +55,10 @@ public class AudioSkipRulesUiTest {
             assertNotNull(sampleHost.findViewById(R.id.audioSkipFocusSelection));
             assertNotNull(sampleHost.findViewById(R.id.audioSkipSetStart));
             assertNotNull(sampleHost.findViewById(R.id.audioSkipSetEnd));
-            assertNotNull(sampleHost.findViewById(R.id.audioSkipStepGroup));
+            MaterialButtonToggleGroup stepGroup = sampleHost.findViewById(R.id.audioSkipStepGroup);
+            assertNotNull(stepGroup);
+            assertNotNull(sampleHost.findViewById(R.id.audioSkipStepFine));
+            assertEquals(R.id.audioSkipStepSmall, stepGroup.getCheckedButtonId());
             assertNotNull(sampleHost.findViewById(R.id.audioSkipJumpStart));
             assertNotNull(sampleHost.findViewById(R.id.audioSkipJumpEnd));
             assertNotNull(sampleHost.findViewById(R.id.audioSkipSampleStart));
@@ -172,5 +177,26 @@ public class AudioSkipRulesUiTest {
         assertEquals(0, AudioSkipRulesActivity.normalizeBetweenMaxForState(10_000, 0));
         assertEquals(30_000, AudioSkipRulesActivity.normalizeBetweenMaxForState(10_000, 30_000));
         assertEquals(30_000, AudioSkipRulesActivity.normalizeBetweenMaxForState(30_000, 10_000));
+    }
+
+    @Test
+    public void deepZoomHelpersRequireHighResWhenCacheBucketsAreCoarserThanColumns() {
+        assertTrue(SampleEditorView.isDeepZoom(500, 320));
+        assertTrue(SampleEditorView.isDeepZoom(3_999, 100));
+        assertTrue(SampleEditorView.isDeepZoom(5_000, 320));
+        assertFalse(SampleEditorView.isDeepZoom(20_000, 320));
+        assertFalse(SampleEditorView.isDeepZoom(5_000, 160));
+        assertTrue(SampleEditorView.isDeepZoom(3_500, 0));
+        assertFalse(SampleEditorView.isDeepZoom(4_000, 0));
+
+        int points = SampleEditorView.highResPointCount(9_875, 10_625, 500, 320);
+        assertTrue(points >= 512 && points <= 4_096);
+
+        SkipWaveform fine = new SkipWaveform(9_875, 10_625, new float[points], new float[points]);
+        assertTrue(SampleEditorView.isHighResAdequate(fine, 10_000, 10_500, 320));
+        assertFalse(SampleEditorView.isHighResAdequate(fine, 9_500, 10_000, 320));
+
+        SkipWaveform coarse = new SkipWaveform(9_000, 11_000, new float[100], new float[100]);
+        assertFalse(SampleEditorView.isHighResAdequate(coarse, 10_000, 10_500, 320));
     }
 }

@@ -36,6 +36,7 @@ final class SkipWaveformCache {
         }
         double stepMs = (double) (waveform.endMs - waveform.startMs) / totalPoints;
         boolean overwriteFine = includeTrailingBucket && stepMs <= BUCKET_MS + 0.5;
+        long lastWrittenBucket = -1;
         for (int index = 0; index < count; index++) {
             long pointStart = waveform.startMs + (long) Math.floor(index * stepMs);
             long pointEnd = waveform.startMs + (long) Math.ceil((index + 1) * stepMs);
@@ -44,7 +45,11 @@ final class SkipWaveformCache {
             float min = waveform.minimum[index];
             float max = waveform.maximum[index];
             for (long bucket = firstBucket; bucket <= lastBucket; bucket++) {
-                writeBucket(bucket, min, max, overwriteFine);
+                boolean firstVisit = bucket > lastWrittenBucket;
+                writeBucket(bucket, min, max, overwriteFine && firstVisit);
+                if (firstVisit) {
+                    lastWrittenBucket = bucket;
+                }
             }
         }
         long coveredEnd = includeTrailingBucket

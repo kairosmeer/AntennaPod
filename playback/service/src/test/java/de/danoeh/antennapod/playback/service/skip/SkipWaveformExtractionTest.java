@@ -286,10 +286,10 @@ public class SkipWaveformExtractionTest {
     }
 
     @Test
-    public void extractSampleAcceptsTwoHundredFiftyMillisecondsAndRejectsShorter() throws Exception {
+    public void extractSampleAcceptsOneHundredFiftyMillisecondsAndRejectsShorter() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> manager.extractSample(
                 "feed", "episode", Uri.parse("file:///jingle.mp3"),
-                SkipMarker.START, 10_000, 10_249, 0, 10_000, new SkipSampleCallback() {
+                SkipMarker.START, 10_000, 10_149, 0, 10_000, new SkipSampleCallback() {
                     @Override
                     public void onSuccess(SkipSample sample) {
                     }
@@ -301,7 +301,7 @@ public class SkipWaveformExtractionTest {
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<SkipSample> saved = new AtomicReference<>();
         manager.extractSample("feed", "episode", Uri.parse("file:///jingle.mp3"),
-                SkipMarker.START, 10_000, 10_250, 0, 10_000, new SkipSampleCallback() {
+                SkipMarker.START, 10_000, 10_150, 0, 10_000, new SkipSampleCallback() {
                     @Override
                     public void onSuccess(SkipSample sample) {
                         saved.set(sample);
@@ -315,8 +315,8 @@ public class SkipWaveformExtractionTest {
                 });
         assertTrue(done.await(5, TimeUnit.SECONDS));
         assertNotNull(saved.get());
-        assertEquals(250, saved.get().durationMs);
-        assertEquals(6, saved.get().fingerprint.frameCount());
+        assertEquals(150, saved.get().durationMs);
+        assertEquals(3, saved.get().fingerprint.frameCount());
     }
 
     @Test

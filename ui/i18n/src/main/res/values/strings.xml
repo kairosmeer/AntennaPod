@@ -1191,6 +1191,7 @@
     <string name="audio_skip_save_sample">Save sample</string>
     <string name="audio_skip_save_rule">Save rule</string>
     <string name="audio_skip_step_size">Step</string>
+    <string name="audio_skip_step_50ms">50ms</string>
     <string name="audio_skip_step_0_1s">0.1s</string>
     <string name="audio_skip_step_0_5s">0.5s</string>
     <string name="audio_skip_step_1s">1s</string>
@@ -1207,7 +1208,7 @@
     <string name="audio_skip_sample_weak">This sample is too quiet or unclear. Choose a stronger clip.</string>
     <string name="audio_skip_validation_name">Enter a rule name.</string>
     <string name="audio_skip_validation_samples">Add the required start and end samples before saving.</string>
-    <string name="audio_skip_validation_duration">Enter a valid duration between 00:00.250 and 00:30.000.</string>
+    <string name="audio_skip_validation_duration">Enter a valid duration between 00:00.150 and 00:30.000.</string>
     <string name="audio_skip_validation_range">The minimum duration must not exceed the maximum duration.</string>
     <string name="audio_skip_validation_fixed">Enter a fixed duration greater than zero.</string>
     <string name="audio_skip_validation_fallback">Enter a fallback duration greater than zero.</string>
