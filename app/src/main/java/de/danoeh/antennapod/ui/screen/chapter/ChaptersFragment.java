@@ -159,7 +159,7 @@ public class ChaptersFragment extends AppCompatDialogFragment {
             if (getActivity() != null) {
                 getActivity().runOnUiThread(() -> {
                     if (!isAdded() || skipHeaderAdapter == null || generation != skipSourceGeneration
-                            || this.media != observedMedia) {
+                            || this.media == null || this.media.getId() != observedMedia.getId()) {
                         return;
                     }
                     if (sourceUri == null) {
@@ -245,7 +245,7 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         skipSourceUri = sourceUri;
         skipAnalysisDuration = Math.max(durationMs, 0);
         SkipManager manager = SkipManager.getInstance(requireContext());
-        if (skipAnalysisDuration > 0 && !SkipStreamingSource.isStreaming(sourceUri)) {
+        if (!SkipStreamingSource.isStreaming(sourceUri)) {
             manager.restoreAnalysis(skipFeedId, skipEpisodeId, sourceUri, skipAnalysisDuration);
         }
         SkipAnalysisSnapshot initialSnapshot = manager.getSnapshot(skipFeedId, skipEpisodeId);
@@ -258,7 +258,8 @@ public class ChaptersFragment extends AppCompatDialogFragment {
             if (getActivity() != null) {
                 getActivity().runOnUiThread(() -> {
                     if (isAdded() && skipHeaderAdapter != null && generation == skipSourceGeneration
-                            && this.media == media && observedFeedId.equals(snapshot.feedId)
+                            && this.media != null && this.media.getId() == media.getId()
+                            && observedFeedId.equals(snapshot.feedId)
                             && observedEpisodeId.equals(snapshot.episodeId) && matchesSource(snapshot, sourceUri)) {
                         displaySkipAnalysis(snapshot);
                     }
@@ -292,43 +293,7 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         boolean isError = snapshot.status == SkipAnalysisStatus.ERROR;
         holder.retry.setVisibility(isError ? View.VISIBLE : View.GONE);
         holder.retry.setEnabled(isError && !retryDisabled);
-        String status;
-        if (snapshot.status == SkipAnalysisStatus.ANALYZING) {
-            status = snapshot.occurrences.isEmpty()
-                    ? getString(R.string.audio_skip_playback_analyzing)
-                    : getString(R.string.audio_skip_playback_analyzing_with_skips,
-                    snapshot.occurrences.size());
-        } else if (snapshot.status == SkipAnalysisStatus.WAITING_FOR_AUDIO) {
-            status = snapshot.error != null
-                    ? getString(R.string.audio_skip_playback_waiting_for_audio_details, snapshot.error)
-                    : snapshot.occurrences.isEmpty()
-                    ? getString(R.string.audio_skip_playback_waiting_for_audio)
-                    : getString(R.string.audio_skip_playback_waiting_with_skips,
-                    snapshot.occurrences.size());
-        } else if (snapshot.status == SkipAnalysisStatus.WINDOW_READY) {
-            status = snapshot.occurrences.isEmpty() && !snapshot.detections.isEmpty()
-                    ? getString(R.string.audio_skip_playback_diagnostics_only,
-                    snapshot.detections.size())
-                    : getString(R.string.audio_skip_playback_window_ready, snapshot.occurrences.size());
-        } else if (snapshot.status == SkipAnalysisStatus.DOWNLOAD_REQUIRED) {
-            status = getString(R.string.audio_skip_playback_download_required);
-        } else if (snapshot.status == SkipAnalysisStatus.READY) {
-            status = snapshot.occurrences.isEmpty()
-                    ? getString(R.string.audio_skip_playback_diagnostics_only,
-                    snapshot.detections.size())
-                    : getString(R.string.audio_skip_playback_ready, snapshot.occurrences.size());
-        } else if (snapshot.status == SkipAnalysisStatus.NO_MATCHES) {
-            status = snapshot.detections.isEmpty()
-                    ? getString(R.string.audio_skip_playback_no_matches)
-                    : getString(R.string.audio_skip_playback_diagnostics_only,
-                    snapshot.detections.size());
-        } else if (snapshot.status == SkipAnalysisStatus.ERROR) {
-            status = snapshot.error == null
-                    ? getString(R.string.audio_skip_playback_error)
-                    : getString(R.string.audio_skip_playback_error_details, snapshot.error);
-        } else {
-            status = getString(R.string.audio_skip_playback_not_analyzed);
-        }
+        String status = formatAnalysisStatus(holder.itemView.getContext(), snapshot);
         holder.status.setText(status);
         LayoutInflater inflater = LayoutInflater.from(holder.itemView.getContext());
         for (SkipOccurrence occurrence : snapshot.occurrences) {
@@ -388,6 +353,51 @@ public class ChaptersFragment extends AppCompatDialogFragment {
             }
             holder.rows.addView(row);
         }
+    }
+
+    static String formatAnalysisStatus(Context context, SkipAnalysisSnapshot snapshot) {
+        if (snapshot.status == SkipAnalysisStatus.ANALYZING) {
+            int percent = snapshot.getCoveragePercent();
+            if (percent > 0) {
+                return snapshot.occurrences.isEmpty()
+                        ? context.getString(R.string.audio_skip_playback_analyzing_progress, percent)
+                        : context.getString(R.string.audio_skip_playback_analyzing_progress_with_skips,
+                                percent, snapshot.occurrences.size());
+            }
+            return snapshot.occurrences.isEmpty()
+                    ? context.getString(R.string.audio_skip_playback_analyzing)
+                    : context.getString(R.string.audio_skip_playback_analyzing_with_skips,
+                            snapshot.occurrences.size());
+        } else if (snapshot.status == SkipAnalysisStatus.WAITING_FOR_AUDIO) {
+            return snapshot.error != null
+                    ? context.getString(R.string.audio_skip_playback_waiting_for_audio_details, snapshot.error)
+                    : snapshot.occurrences.isEmpty()
+                    ? context.getString(R.string.audio_skip_playback_waiting_for_audio)
+                    : context.getString(R.string.audio_skip_playback_waiting_with_skips,
+                            snapshot.occurrences.size());
+        } else if (snapshot.status == SkipAnalysisStatus.WINDOW_READY) {
+            return snapshot.occurrences.isEmpty() && !snapshot.detections.isEmpty()
+                    ? context.getString(R.string.audio_skip_playback_diagnostics_only,
+                            snapshot.detections.size())
+                    : context.getString(R.string.audio_skip_playback_window_ready, snapshot.occurrences.size());
+        } else if (snapshot.status == SkipAnalysisStatus.DOWNLOAD_REQUIRED) {
+            return context.getString(R.string.audio_skip_playback_download_required);
+        } else if (snapshot.status == SkipAnalysisStatus.READY) {
+            return snapshot.occurrences.isEmpty()
+                    ? context.getString(R.string.audio_skip_playback_diagnostics_only,
+                            snapshot.detections.size())
+                    : context.getString(R.string.audio_skip_playback_ready, snapshot.occurrences.size());
+        } else if (snapshot.status == SkipAnalysisStatus.NO_MATCHES) {
+            return snapshot.detections.isEmpty()
+                    ? context.getString(R.string.audio_skip_playback_no_matches)
+                    : context.getString(R.string.audio_skip_playback_diagnostics_only,
+                            snapshot.detections.size());
+        } else if (snapshot.status == SkipAnalysisStatus.ERROR) {
+            return snapshot.error == null
+                    ? context.getString(R.string.audio_skip_playback_error)
+                    : context.getString(R.string.audio_skip_playback_error_details, snapshot.error);
+        }
+        return context.getString(R.string.audio_skip_playback_not_analyzed);
     }
 
     static String formatMatchQuality(Context context, SkipOccurrence occurrence) {
@@ -619,7 +629,8 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         }
         PlaybackController.bindToMedia3Service(getActivity(), controller -> {
             long effectiveDuration = Math.max(duration, resolveSkipDuration(controller, capturedMedia));
-            if (getActivity() != null && this.media == capturedMedia && effectiveDuration > 0) {
+            if (getActivity() != null && this.media != null
+                    && this.media.getId() == capturedMedia.getId() && effectiveDuration > 0) {
                 SkipManager.getInstance(requireContext()).retryAnalysis(skipFeedId, skipEpisodeId, skipSourceUri,
                         effectiveDuration, Math.max(0, controller.getCurrentPosition()),
                         SkipPriority.HIGH);
@@ -766,7 +777,9 @@ public class ChaptersFragment extends AppCompatDialogFragment {
     }
 
     private void onMediaChanged(FeedMedia media) {
-        if (skipSubscription != null) {
+        boolean mediaChanged = this.media == null || this.media.getId() != media.getId();
+        boolean resubscribe = shouldResubscribeSkipAnalysis(media, mediaChanged);
+        if (resubscribe && skipSubscription != null) {
             skipSubscription.close();
             skipSubscription = null;
         }
@@ -781,9 +794,29 @@ public class ChaptersFragment extends AppCompatDialogFragment {
         swipeRefreshLayout.setEnabled(media.getItem() != null
                 && !TextUtils.isEmpty(media.getItem().getPodcastIndexChapterUrl()));
         int positionOfCurrentChapter = getCurrentChapter(media, media.getPosition());
-        observeSkipAnalysis();
+        if (resubscribe) {
+            observeSkipAnalysis();
+        }
         updateChapterSelection(positionOfCurrentChapter, true);
         updateEmptyState();
+    }
+
+    private boolean shouldResubscribeSkipAnalysis(FeedMedia updatedMedia, boolean mediaChanged) {
+        if (mediaChanged || skipSubscription == null || skipSourceUri == null) {
+            return true;
+        }
+        return shouldResubscribeSkipAnalysisSource(updatedMedia, skipSourceUri);
+    }
+
+    static boolean shouldResubscribeSkipAnalysisSource(@Nullable FeedMedia media, @Nullable Uri activeSource) {
+        if (media == null || activeSource == null) {
+            return true;
+        }
+        if (media.localFileAvailable() && media.getLocalFileUrl() != null) {
+            return !Uri.parse(media.getLocalFileUrl()).equals(activeSource);
+        }
+        return !SkipStreamingSource.isStreaming(activeSource)
+                || !SkipStreamingSource.isAvailable(activeSource);
     }
 
     private void updateChapterSelection(int position, boolean scrollTo) {

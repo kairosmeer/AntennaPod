@@ -191,17 +191,10 @@ public class EpisodeDownloadWorker extends Worker {
             MediaDownloadedHandler handler = new MediaDownloadedHandler(
                     getApplicationContext(), downloader.getResult(), request);
             handler.run();
-            DBWriter.addDownloadStatus(handler.getUpdatedStatus());
-            SkipAnalysisScheduler scheduler = SkipAnalysisScheduler.get();
-            if (scheduler != null && media.getItem() != null && media.getItem().getFeed() != null) {
-                try {
-                    if (scheduler.hasEnabledRules(getApplicationContext(),
-                            String.valueOf(media.getItem().getFeed().getId()))) {
-                        scheduler.enqueue(getApplicationContext(), media.getId());
-                    }
-                } catch (RuntimeException error) {
-                    Log.w(TAG, "Unable to enqueue audio skip analysis", error);
-                }
+            DownloadResult updatedStatus = handler.getUpdatedStatus();
+            DBWriter.addDownloadStatus(updatedStatus);
+            if (updatedStatus.isSuccessful()) {
+                enqueueSkipAnalysis(getApplicationContext(), media);
             }
             DownloadAnnouncer.announceCompleted(getApplicationContext(), request.getTitle());
             return Result.success();
@@ -227,6 +220,28 @@ public class EpisodeDownloadWorker extends Worker {
         }
         sendMessage(request.getTitle(), false);
         return retry3times();
+    }
+
+    static void enqueueSkipAnalysis(Context context, FeedMedia media) {
+        SkipAnalysisScheduler scheduler = SkipAnalysisScheduler.get();
+        if (scheduler == null || media == null) {
+            return;
+        }
+        FeedMedia resolved = media;
+        if ((resolved.getItem() == null || resolved.getItem().getFeed() == null) && resolved.getId() > 0) {
+            resolved = DBReader.getFeedMedia(resolved.getId());
+        }
+        if (resolved == null || resolved.getItem() == null || resolved.getItem().getFeed() == null) {
+            return;
+        }
+        try {
+            if (scheduler.hasEnabledRules(context,
+                    String.valueOf(resolved.getItem().getFeed().getId()))) {
+                scheduler.enqueue(context, resolved.getId());
+            }
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to enqueue audio skip analysis", error);
+        }
     }
 
     private Result retry3times() {

@@ -4,7 +4,9 @@
     tools:ignore="MissingTranslation">
 
     <string name="audio_skip_playback_analyzing">Analyzing automatic skip sections</string>
+    <string name="audio_skip_playback_analyzing_progress">Analyzing automatic skip sections (%1$d%%)</string>
     <string name="audio_skip_playback_analyzing_with_skips">Analyzing automatic skip sections (%1$d)</string>
+    <string name="audio_skip_playback_analyzing_progress_with_skips">Analyzing automatic skip sections (%1$d%%, %2$d detected)</string>
     <string name="audio_skip_playback_ready">Automatic skip sections available (%1$d)</string>
     <string name="audio_skip_playback_no_matches">No automatic skip sections detected</string>
     <string name="audio_skip_playback_not_analyzed">Automatic skip analysis not started</string>
@@ -17,12 +19,14 @@
     <string name="audio_skip_playback_download_required">Download the episode to analyze the remaining audio</string>
     <string name="audio_skip_playback_no_audio">No playable audio source</string>
     <string name="audio_skip_playback_analyzing_short">Analyzing</string>
+    <string name="audio_skip_playback_analyzing_progress_short">Analyzing %1$d%%</string>
     <string name="audio_skip_playback_ready_short">Skips (%1$d)</string>
     <string name="audio_skip_playback_no_matches_short">No skips</string>
     <string name="audio_skip_playback_waiting_for_audio_short">Waiting</string>
     <string name="audio_skip_playback_waiting_with_skips">Waiting for streamed audio. Automatic skip sections available (%1$d)</string>
     <string name="audio_skip_playback_waiting_with_skips_short">Waiting · Skips (%1$d)</string>
     <string name="audio_skip_playback_analyzing_with_skips_short">Analyzing · Skips (%1$d)</string>
+    <string name="audio_skip_playback_analyzing_progress_with_skips_short">Analyzing %1$d%% · Skips (%2$d)</string>
     <string name="audio_skip_playback_window_ready_short">Skips (%1$d)</string>
     <string name="audio_skip_playback_download_required_short">Download</string>
     <string name="audio_skip_playback_diagnostics_only_short">Diagnostics (%1$d)</string>
@@ -42,6 +46,7 @@
     <string name="audio_skip_playback_add_end_marker">Add end marker</string>
     <string name="audio_skip_playback_add_start_marker">Add start marker</string>
     <string name="audio_skip_playback_coverage_accessibility">Analyzed audio from %1$s to %2$s</string>
+    <string name="audio_skip_playback_coverage_multi_accessibility">Analyzed %1$d percent of audio across %2$d sections</string>
     <string name="audio_skip_playback_detected_with_quality_accessibility">Detected automatic skip section from %1$s to %2$s, match quality %3$d percent</string>
     <string name="audio_skip_playback_detected_with_pair_quality_accessibility">Detected automatic skip section from %1$s to %2$s, start match %3$d percent, end match %4$d percent</string>
     <string name="audio_skip_playback_detected_count_accessibility">Detected automatic skip sections: %1$d</string>

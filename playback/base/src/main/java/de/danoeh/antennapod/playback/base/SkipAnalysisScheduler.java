@@ -23,4 +23,7 @@ public abstract class SkipAnalysisScheduler {
 
     public void removeFeed(Context context, String feedId) {
     }
+
+    public void enqueueFeed(Context context, long feedId) {
+    }
 }

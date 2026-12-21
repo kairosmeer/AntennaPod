@@ -39,18 +39,22 @@ public final class SkipManager {
     private final Map<String, SkipAnalysisSnapshot> snapshots = new HashMap<>();
     private final Map<String, List<SkipAnalysisCallback>> observers = new HashMap<>();
     private final Map<String, AnalysisJob> jobs = new HashMap<>();
-    private final Set<String> restoringAnalyses = new HashSet<>();
+    private final Map<String, Object> restoringAnalyses = new HashMap<>();
     private final Map<String, SkipAnalysisCache.Entry> streamingCheckpoints = new HashMap<>();
     private final List<AnalysisJob> decoderSessionOwners = new ArrayList<>();
 
     private SkipManager(Context context) {
         this.context = context.getApplicationContext();
         ruleStore = new SkipRuleStore(this.context);
-        analysisCache = new SkipAnalysisCache(this.context.getCacheDir());
+        analysisCache = SkipAnalysisCache.durable(this.context.getFilesDir());
     }
 
     static SkipManager createForTest(Context context) {
         return new SkipManager(context);
+    }
+
+    File getAnalysisDirectory() {
+        return analysisCache.getDirectory();
     }
 
     public static SkipManager getInstance(Context context) {
@@ -97,6 +101,7 @@ public final class SkipManager {
             throw new IllegalArgumentException("Rule is required");
         }
         rule.validate();
+        long updatedRevision;
         synchronized (ruleLock) {
             SkipRuleStore.RuleSet current = readRuleSetForMutation(validFeedId);
             List<SkipRule> rules = new ArrayList<>();
@@ -112,17 +117,25 @@ public final class SkipManager {
             if (!replaced) {
                 rules.add(rule);
             }
-            SkipRuleStore.RuleSet updated = new SkipRuleStore.RuleSet(current.revision + 1, rules);
+            updatedRevision = current.revision + 1;
+            SkipRuleStore.RuleSet updated = new SkipRuleStore.RuleSet(updatedRevision, rules);
             ruleStore.write(validFeedId, updated);
             ruleCache.put(validFeedId, updated);
         }
         synchronized (this) {
             invalidateFeed(validFeedId);
         }
+        synchronized (analysisCache) {
+            try {
+                analysisCache.deleteFeedBeforeRevision(validFeedId, updatedRevision);
+            } catch (IOException expected) {
+            }
+        }
     }
 
     public void deleteRule(String feedId, String ruleId) throws IOException {
         String validFeedId = requireId(feedId);
+        long updatedRevision;
         synchronized (ruleLock) {
             SkipRuleStore.RuleSet current = readRuleSetForMutation(validFeedId);
             List<SkipRule> rules = new ArrayList<>();
@@ -131,12 +144,19 @@ public final class SkipManager {
                     rules.add(rule);
                 }
             }
-            SkipRuleStore.RuleSet updated = new SkipRuleStore.RuleSet(current.revision + 1, rules);
+            updatedRevision = current.revision + 1;
+            SkipRuleStore.RuleSet updated = new SkipRuleStore.RuleSet(updatedRevision, rules);
             ruleStore.write(validFeedId, updated);
             ruleCache.put(validFeedId, updated);
         }
         synchronized (this) {
             invalidateFeed(validFeedId);
+        }
+        synchronized (analysisCache) {
+            try {
+                analysisCache.deleteFeedBeforeRevision(validFeedId, updatedRevision);
+            } catch (IOException expected) {
+            }
         }
     }
 
@@ -151,6 +171,12 @@ public final class SkipManager {
         }
         synchronized (this) {
             invalidateFeed(validFeedId);
+        }
+        synchronized (analysisCache) {
+            try {
+                analysisCache.deleteFeed(validFeedId);
+            } catch (IOException expected) {
+            }
         }
     }
 
@@ -221,26 +247,64 @@ public final class SkipManager {
     }
 
     public void restoreAnalysis(String feedId, String episodeId, Uri audioUri, long durationMs) {
+        if (audioUri == null || durationMs < 0 || durationMs > Long.MAX_VALUE / 1_000) {
+            throw new IllegalArgumentException("Invalid analysis request");
+        }
+        validateAudioSource(audioUri);
         String validFeedId = requireId(feedId);
         String validEpisodeId = requireId(episodeId);
-        validateAnalysis(audioUri, durationMs, 0);
         if (!reusableSource(audioUri)) {
             return;
         }
         String analysisKey = key(validFeedId, validEpisodeId);
+        Object restoreToken;
         synchronized (this) {
             AnalysisJob existing = jobs.get(analysisKey);
             SkipAnalysisSnapshot snapshot = snapshots.get(analysisKey);
-            if (existing != null || restoringAnalyses.contains(analysisKey)
+            if (existing != null || restoringAnalyses.containsKey(analysisKey)
                     || snapshot != null && snapshot.status != SkipAnalysisStatus.NOT_ANALYZED) {
                 return;
             }
-            restoringAnalyses.add(analysisKey);
+            restoreToken = new Object();
+            restoringAnalyses.put(analysisKey, restoreToken);
         }
         Thread restoreThread = new Thread(() -> restoreAnalysis(validFeedId, validEpisodeId, audioUri,
-                durationMs, analysisKey), "skip-audio-analysis-restore");
+                durationMs, analysisKey, restoreToken), "skip-audio-analysis-restore");
         restoreThread.setDaemon(true);
         restoreThread.start();
+    }
+
+    boolean hasCompletedAnalysis(String feedId, String episodeId, Uri audioUri) {
+        if (audioUri == null || !reusableSource(audioUri)) {
+            return false;
+        }
+        String validFeedId = requireId(feedId);
+        String validEpisodeId = requireId(episodeId);
+        SkipRuleStore.RuleSet saved;
+        try {
+            saved = readRuleSet(validFeedId);
+        } catch (IOException error) {
+            return false;
+        }
+        String identity = sourceIdentity(audioUri);
+        synchronized (this) {
+            SkipAnalysisSnapshot snapshot = snapshots.get(key(validFeedId, validEpisodeId));
+            if (snapshot != null && snapshot.rulesRevision == saved.revision
+                    && identity.equals(snapshot.sourceIdentity)
+                    && (snapshot.status == SkipAnalysisStatus.READY
+                    || snapshot.status == SkipAnalysisStatus.NO_MATCHES)
+                    && snapshot.isFullyCovered()) {
+                return true;
+            }
+        }
+        try {
+            SkipAnalysisCache.Entry cached = analysisCache.read(validFeedId, validEpisodeId);
+            return cached != null && cached.rulesRevision == saved.revision
+                    && identity.equals(cached.sourceIdentity)
+                    && isFullyCovered(cached.coverage, cached.durationMs);
+        } catch (IOException error) {
+            return false;
+        }
     }
 
     public void removeAnalysis(String feedId, String episodeId) {
@@ -296,8 +360,8 @@ public final class SkipManager {
         AnalysisJob existing = jobs.get(key);
         SkipAnalysisSnapshot snapshot = snapshots.get(key);
         if (existing != null && snapshot != null && snapshot.status == SkipAnalysisStatus.ERROR
-                && !existing.task.isCancelled() && existing.audioUri.equals(audioUri)
-                && existing.requestedDurationMs == durationMs) {
+                && !existing.task.isCancelled() && sameAudioSource(existing.audioUri, audioUri)
+                && (existing.requestedDurationMs == durationMs || reusableSource(audioUri))) {
             existing.retry(positionMs, requestedPriority);
             existing.emit(SkipAnalysisStatus.ANALYZING, null);
             existing.enqueue();
@@ -318,14 +382,16 @@ public final class SkipManager {
         String key = key(validFeedId, validEpisodeId);
         AnalysisJob existing = jobs.get(key);
         if (existing != null && existing.noEnabledRules && !existing.task.isCancelled()
-                && existing.audioUri.equals(audioUri) && existing.requestedDurationMs == durationMs
+                && sameAudioSource(existing.audioUri, audioUri)
+                && (existing.requestedDurationMs == durationMs || reusableSource(audioUri))
                 && existing.fetchMissing == fetchMissing) {
             return taskForPriority(existing, requestedPriority);
         }
         SkipAnalysisSnapshot existingSnapshot = snapshots.get(key);
         if (existing != null && existing.task.isDone() && !existing.task.isCancelled()
-                && reusableSource(audioUri) && existing.audioUri.equals(audioUri)
-                && (existing.requestedDurationMs == durationMs || existing.durationMs == durationMs)
+                && reusableSource(audioUri) && sameAudioSource(existing.audioUri, audioUri)
+                && (existing.requestedDurationMs == durationMs || existing.durationMs == durationMs
+                || existing.reachedEof || existing.durationMs >= durationMs)
                 && existing.identity != null
                 && existing.identity.equals(sourceIdentity(audioUri)) && existingSnapshot != null
                 && (existingSnapshot.status == SkipAnalysisStatus.READY
@@ -334,19 +400,22 @@ public final class SkipManager {
         }
         if (existing != null && !existing.task.isDone()
                 && (reusableSource(audioUri) || SkipStreamingSource.isStreaming(audioUri))
-                && existing.audioUri.equals(audioUri)
-                && (existing.requestedDurationMs == durationMs || SkipStreamingSource.isStreaming(audioUri))
+                && sameAudioSource(existing.audioUri, audioUri)
                 && (reusableSource(audioUri) || existing.fetchMissing == fetchMissing)) {
             if (requestedPriority.value > existing.priority.value) {
                 return taskForPriority(existing, requestedPriority);
             }
-            existing.durationMs = durationMs;
-            existing.requestedDurationMs = durationMs;
-            existing.positionMs = positionMs;
-            existing.bufferedPositionMs = bufferedPositionMs;
-            existing.priority = requestedPriority;
+            synchronized (existing) {
+                existing.requestedDurationMs = durationMs;
+                if (!existing.reachedEof) {
+                    existing.durationMs = Math.max(existing.durationMs, durationMs);
+                }
+                existing.positionMs = positionMs;
+                existing.bufferedPositionMs = bufferedPositionMs;
+                existing.priority = requestedPriority;
+            }
             executor.reprioritize(existing.task, existing.priority);
-            existing.wake(true);
+            existing.wake(SkipStreamingSource.isStreaming(audioUri));
             return taskForPriority(existing, requestedPriority);
         }
         if (existing != null) {
@@ -355,11 +424,26 @@ public final class SkipManager {
         AnalysisJob job = new AnalysisJob(validFeedId, validEpisodeId, audioUri, durationMs,
                 positionMs, bufferedPositionMs, requestedPriority, null, null, -1, -1, fetchMissing);
         jobs.put(key, job);
-        snapshots.put(key, new SkipAnalysisSnapshot(feedId, episodeId, SkipAnalysisStatus.ANALYZING,
-                0, null, durationMs, Collections.emptyList(), Collections.emptyList(), null,
-                System.currentTimeMillis()));
+        snapshots.put(key, initialSnapshot(existingSnapshot, validFeedId, validEpisodeId, audioUri, durationMs));
         job.enqueue();
         return taskForPriority(job, requestedPriority);
+    }
+
+    private static SkipAnalysisSnapshot initialSnapshot(SkipAnalysisSnapshot existingSnapshot, String feedId,
+                                                        String episodeId, Uri audioUri, long durationMs) {
+        if (existingSnapshot != null && existingSnapshot.status != SkipAnalysisStatus.NOT_ANALYZED
+                && existingSnapshot.status != SkipAnalysisStatus.ERROR
+                && existingSnapshot.sourceIdentity != null
+                && existingSnapshot.sourceIdentity.equals(sourceIdentity(audioUri))) {
+            return new SkipAnalysisSnapshot(feedId, episodeId, SkipAnalysisStatus.ANALYZING,
+                    existingSnapshot.rulesRevision, existingSnapshot.sourceIdentity,
+                    Math.max(existingSnapshot.durationMs, durationMs), existingSnapshot.coverage,
+                    existingSnapshot.occurrences, existingSnapshot.detections, null,
+                    System.currentTimeMillis());
+        }
+        return new SkipAnalysisSnapshot(feedId, episodeId, SkipAnalysisStatus.ANALYZING,
+                0, null, durationMs, Collections.emptyList(), Collections.emptyList(), null,
+                System.currentTimeMillis());
     }
 
     private SkipTask taskForPriority(AnalysisJob job, SkipPriority requestedPriority) {
@@ -373,7 +457,8 @@ public final class SkipManager {
         });
     }
 
-    private void restoreAnalysis(String feedId, String episodeId, Uri audioUri, long durationMs, String analysisKey) {
+    private void restoreAnalysis(String feedId, String episodeId, Uri audioUri, long durationMs,
+                                 String analysisKey, Object restoreToken) {
         try {
             SkipRuleStore.RuleSet saved = readRuleSet(feedId);
             SkipAnalysisCache.Entry cached = analysisCache.read(feedId, episodeId);
@@ -395,12 +480,13 @@ public final class SkipManager {
                     rules.add(rule);
                 }
             }
-            long effectiveDurationMs = cached.durationMs;
-            Resolution resolution = resolveAll(rules, cached.hits, effectiveDurationMs, cached.coverage);
-            SkipAnalysisStatus status = isFullyCovered(cached.coverage, effectiveDurationMs)
+            long effectiveDurationMs = resolveCachedDuration(cached, durationMs);
+            List<SkipCoverage> normalizedCoverage = mergeCoverage(cached.coverage, Collections.emptyList());
+            Resolution resolution = resolveAll(rules, cached.hits, effectiveDurationMs, normalizedCoverage);
+            SkipAnalysisStatus status = isFullyCovered(normalizedCoverage, effectiveDurationMs)
                     ? completedStatus(resolution) : SkipAnalysisStatus.ANALYZING;
             synchronized (this) {
-                if (jobs.containsKey(analysisKey)) {
+                if (restoringAnalyses.get(analysisKey) != restoreToken || jobs.containsKey(analysisKey)) {
                     return;
                 }
                 SkipAnalysisSnapshot existing = snapshots.get(analysisKey);
@@ -408,8 +494,8 @@ public final class SkipManager {
                     return;
                 }
                 publish(analysisKey, new SkipAnalysisSnapshot(feedId, episodeId, status, saved.revision,
-                        identity, effectiveDurationMs, cached.coverage, resolution.occurrences, resolution.detections,
-                        null, System.currentTimeMillis()));
+                        identity, effectiveDurationMs, normalizedCoverage, resolution.occurrences,
+                        resolution.detections, null, System.currentTimeMillis()));
             }
         } catch (IOException | RuntimeException error) {
             if (BuildConfig.DEBUG) {
@@ -418,7 +504,9 @@ public final class SkipManager {
             }
         } finally {
             synchronized (this) {
-                restoringAnalyses.remove(analysisKey);
+                if (restoringAnalyses.get(analysisKey) == restoreToken) {
+                    restoringAnalyses.remove(analysisKey);
+                }
             }
         }
     }
@@ -435,6 +523,9 @@ public final class SkipManager {
         job.positionMs = positionMs;
         job.priority = priority == null ? SkipPriority.BACKGROUND : priority;
         executor.reprioritize(job.task, job.priority);
+        if (!SkipStreamingSource.isStreaming(job.audioUri)) {
+            job.wake(false);
+        }
         return true;
     }
 
@@ -637,8 +728,8 @@ public final class SkipManager {
         private volatile float playbackSpeed = 1;
         private List<SkipRule> rules;
         private long revision;
-        private long durationMs;
-        private boolean reachedEof;
+        private volatile long durationMs;
+        private volatile boolean reachedEof;
         private String identity;
         private boolean noEnabledRules;
         private List<SkipCoverage> coverage = new ArrayList<>();
@@ -690,11 +781,14 @@ public final class SkipManager {
         }
 
         synchronized void wake(boolean resetStreamingPass) {
-            resetStreamingPassRequested |= resetStreamingPass;
             if (queued) {
-                wakeRequested |= fetchMissing || resetStreamingPass || streamingPassExhausted;
+                resetStreamingPassRequested |= resetStreamingPass;
+                wakeRequested |= fetchMissing || resetStreamingPass || streamingPassExhausted
+                        || (identity != null && rules != null && SkipStreamingSource.isStreaming(audioUri)
+                        && streamingAnalysisEndMs >= 0 && streamingWindowEnd() > streamingAnalysisEndMs);
             } else if (identity == null || !SkipStreamingSource.isStreaming(audioUri)
                     || !isCoveredFrom(coverage, streamingWindowStart(), streamingWindowEnd())) {
+                resetStreamingPassRequested = false;
                 streamingAnalysisPositionMs = -1;
                 enqueue();
             }
@@ -726,7 +820,9 @@ public final class SkipManager {
                 checkCancelled();
                 if (identity == null) {
                     initialize();
-                    emit(SkipAnalysisStatus.ANALYZING, null);
+                    if (rules.isEmpty() || !isFullyCovered(coverage, durationMs)) {
+                        emit(SkipAnalysisStatus.ANALYZING, null);
+                    }
                 }
                 checkCancelled();
                 if (streamingUnsupported) {
@@ -767,6 +863,8 @@ public final class SkipManager {
                             streamingAnalysisEndMs = coverageEnd;
                             resetStreamingPassRequested = false;
                             streamingPassExhausted = false;
+                        } else if (coverageEnd > streamingAnalysisEndMs) {
+                            streamingAnalysisEndMs = coverageEnd;
                         }
                         startMs = firstUncovered(Math.max(coverageStart, streamingAnalysisPositionMs),
                                 streamingAnalysisEndMs, coverage);
@@ -834,7 +932,7 @@ public final class SkipManager {
                 }
                 boolean fullyCovered = isFullyCovered(coverage, durationMs);
                 boolean emptyStreamingWindow = streamingPlayback && coverageEnd <= coverageStart
-                        && !fullyCovered;
+                        && !fullyCovered && firstUncovered(coverageStart, durationMs, coverage) <= coverageStart;
                 SkipAnalysisStatus status = fullyCovered
                         ? completedStatus(resolution)
                         : waitingForAudio || emptyStreamingWindow ? SkipAnalysisStatus.WAITING_FOR_AUDIO
@@ -933,9 +1031,9 @@ public final class SkipManager {
                     if (cached != null && identity.equals(cached.sourceIdentity)
                             && cached.rulesRevision == revision
                             && matchesCachedDuration(cached, requestedDurationMs)) {
-                        durationMs = cached.durationMs;
+                        durationMs = resolveCachedDuration(cached, requestedDurationMs);
                         reachedEof = cached.reachedEof;
-                        coverage = new ArrayList<>(cached.coverage);
+                        coverage = mergeCoverage(cached.coverage, Collections.emptyList());
                         hits = new ArrayList<>(cached.hits);
                     }
                 } catch (IOException expected) {
@@ -948,9 +1046,9 @@ public final class SkipManager {
                 if (cached != null && identity.equals(cached.sourceIdentity)
                         && cached.rulesRevision == revision
                         && matchesCachedDuration(cached, requestedDurationMs)) {
-                    durationMs = cached.durationMs;
+                    durationMs = resolveCachedDuration(cached, requestedDurationMs);
                     reachedEof = cached.reachedEof;
-                    coverage = new ArrayList<>(cached.coverage);
+                    coverage = mergeCoverage(cached.coverage, Collections.emptyList());
                     hits = new ArrayList<>(cached.hits);
                 }
             }
@@ -1059,6 +1157,13 @@ public final class SkipManager {
                     }
                 }
                 coverage = trimmed;
+                List<SkipMarkerHit> trimmedHits = new ArrayList<>();
+                for (SkipMarkerHit hit : hits) {
+                    if (hit.timeMs < durationMs) {
+                        trimmedHits.add(hit);
+                    }
+                }
+                hits = trimmedHits;
                 if (startMs >= durationMs) {
                     return false;
                 }
@@ -1368,9 +1473,7 @@ public final class SkipManager {
                 if (task.isCancellationRequested() || (callback == null && jobs.get(key) != this)) {
                     return;
                 }
-                Resolution resolution = error == null || status == SkipAnalysisStatus.WAITING_FOR_AUDIO
-                        ? resolveAll(rules, hits, durationMs, coverage)
-                        : Resolution.EMPTY;
+                Resolution resolution = resolveAll(rules, hits, durationMs, coverage);
                 if (BuildConfig.DEBUG && Log.isLoggable(MATCH_TAG, Log.DEBUG)) {
                     for (SkipOccurrence occurrence : resolution.occurrences) {
                         Log.d(MATCH_TAG, "occurrence rule=" + occurrence.ruleId + " range="
@@ -1421,14 +1524,21 @@ public final class SkipManager {
     }
 
     private static boolean matchesCachedDuration(SkipAnalysisCache.Entry cached, long requestedDurationMs) {
-        if (cached.durationMs > requestedDurationMs) {
-            return false;
+        return cached != null && cached.durationMs > 0 && requestedDurationMs >= 0;
+    }
+
+    private static long resolveCachedDuration(SkipAnalysisCache.Entry cached, long requestedDurationMs) {
+        if (cached.reachedEof || requestedDurationMs <= 0) {
+            return cached.durationMs;
         }
-        if (cached.durationMs == requestedDurationMs
-                || cached.requestedDurationMs == requestedDurationMs) {
-            return true;
+        long minimumDurationMs = 0;
+        for (SkipCoverage range : cached.coverage) {
+            minimumDurationMs = Math.max(minimumDurationMs, range.endMs);
         }
-        return cached.reachedEof && isFullyCovered(cached.coverage, cached.durationMs);
+        for (SkipMarkerHit hit : cached.hits) {
+            minimumDurationMs = Math.max(minimumDurationMs, hit.timeMs + 1);
+        }
+        return Math.max(requestedDurationMs, minimumDurationMs);
     }
 
     private static SkipAnalysisStatus completedStatus(Resolution resolution) {
@@ -1467,7 +1577,7 @@ public final class SkipManager {
         return new ArrayList<>(values.values());
     }
 
-    private static boolean isFullyCovered(List<SkipCoverage> coverage, long durationMs) {
+    static boolean isFullyCovered(List<SkipCoverage> coverage, long durationMs) {
         return firstUncovered(0, durationMs, coverage) >= durationMs;
     }
 
@@ -1542,6 +1652,7 @@ public final class SkipManager {
         Set<String> keys = new HashSet<>(snapshots.keySet());
         keys.addAll(jobs.keySet());
         keys.addAll(observers.keySet());
+        keys.addAll(restoringAnalyses.keySet());
         Map<String, SkipAnalysisSnapshot> invalidated = new HashMap<>();
         for (String key : keys) {
             if (key.startsWith(feedId + "\n")) {
@@ -1562,6 +1673,18 @@ public final class SkipManager {
                 publish(entry.getKey(), entry.getValue());
             }
         }
+    }
+
+    private static boolean sameAudioSource(Uri first, Uri second) {
+        if (first.equals(second)) {
+            return true;
+        }
+        if (reusableSource(first) && reusableSource(second)
+                && first.getPath() != null && second.getPath() != null) {
+            return new File(first.getPath()).getAbsolutePath()
+                    .equals(new File(second.getPath()).getAbsolutePath());
+        }
+        return false;
     }
 
     private static boolean reusableSource(Uri uri) {
@@ -1623,7 +1746,6 @@ public final class SkipManager {
     }
 
     private static final class Resolution {
-        private static final Resolution EMPTY = new Resolution(Collections.emptyList(), Collections.emptyList());
         private final List<SkipOccurrence> occurrences;
         private final List<SkipDetection> detections;
 

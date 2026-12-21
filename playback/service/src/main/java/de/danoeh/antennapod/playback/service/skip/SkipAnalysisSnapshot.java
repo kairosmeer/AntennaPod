@@ -47,4 +47,39 @@ public final class SkipAnalysisSnapshot {
                 0, null, 0, Collections.emptyList(), Collections.emptyList(), null,
                 System.currentTimeMillis());
     }
+
+    public long getCoveredDurationMs() {
+        if (coverage.isEmpty()) {
+            return 0;
+        }
+        List<SkipCoverage> merged = SkipManager.mergeCoverage(coverage, Collections.emptyList());
+        long total = 0;
+        for (SkipCoverage range : merged) {
+            long start = Math.max(0, range.startMs);
+            long end = durationMs > 0 ? Math.min(durationMs, range.endMs) : range.endMs;
+            if (end > start) {
+                total += end - start;
+            }
+        }
+        return total;
+    }
+
+    public boolean isFullyCovered() {
+        return durationMs > 0 && SkipManager.isFullyCovered(coverage, durationMs);
+    }
+
+    public int getCoveragePercent() {
+        if (durationMs <= 0) {
+            return 0;
+        }
+        if (status == SkipAnalysisStatus.READY || status == SkipAnalysisStatus.NO_MATCHES || isFullyCovered()) {
+            return 100;
+        }
+        long covered = getCoveredDurationMs();
+        if (covered <= 0) {
+            return 0;
+        }
+        int percent = (int) Math.round(covered * 100.0 / durationMs);
+        return Math.min(99, Math.max(1, percent));
+    }
 }

@@ -265,10 +265,21 @@ public class DBWriter {
 
     private static void removeSkipAnalysis(@NonNull Context context, @NonNull FeedMedia media) {
         SkipAnalysisScheduler scheduler = SkipAnalysisScheduler.get();
-        if (scheduler != null && media.getItem() != null && media.getItem().getFeed() != null) {
+        if (scheduler == null) {
+            return;
+        }
+        FeedMedia resolved = media;
+        if ((resolved.getItem() == null || resolved.getItem().getFeed() == null) && resolved.getId() > 0) {
+            FeedMedia loaded = DBReader.getFeedMedia(resolved.getId());
+            if (loaded != null) {
+                resolved = loaded;
+            }
+        }
+        if (resolved.getItem() != null && resolved.getItem().getFeed() != null) {
             try {
-                scheduler.remove(context, media.getId(), String.valueOf(media.getItem().getFeed().getId()),
-                        String.valueOf(media.getItem().getId()));
+                scheduler.remove(context, resolved.getId(),
+                        String.valueOf(resolved.getItem().getFeed().getId()),
+                        String.valueOf(resolved.getItem().getId()));
             } catch (RuntimeException error) {
                 Log.w(TAG, "Unable to remove audio skip analysis", error);
             }

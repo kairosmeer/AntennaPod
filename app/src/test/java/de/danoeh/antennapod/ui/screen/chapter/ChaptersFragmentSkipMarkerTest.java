@@ -19,16 +19,22 @@ import de.danoeh.antennapod.model.feed.FeedMedia;
 import de.danoeh.antennapod.playback.service.skip.AudioFingerprint;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisSnapshot;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisStatus;
+import de.danoeh.antennapod.playback.service.skip.SkipCoverage;
 import de.danoeh.antennapod.playback.service.skip.SkipDetection;
 import de.danoeh.antennapod.playback.service.skip.SkipMarker;
 import de.danoeh.antennapod.playback.service.skip.SkipOccurrence;
 import de.danoeh.antennapod.playback.service.skip.SkipRule;
 import de.danoeh.antennapod.playback.service.skip.SkipSample;
+import de.danoeh.antennapod.playback.service.skip.SkipStreamingSource;
 import de.danoeh.antennapod.ui.screen.feed.preferences.audioskip.AudioSkipRulesActivity;
 import de.danoeh.antennapod.ui.screen.playback.audio.ChapterSeekBar;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+import org.robolectric.annotation.Implementation;
+import org.robolectric.annotation.Implements;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -40,7 +46,13 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
+@Config(shadows = ChaptersFragmentSkipMarkerTest.StreamingSourceShadow.class)
 public class ChaptersFragmentSkipMarkerTest {
+    @Before
+    public void setUp() {
+        StreamingSourceShadow.availableUri = null;
+    }
+
     @Test
     public void selectsMissingMarkerTargetOnlyForBetweenRuleMissingDetections() {
         SkipRule between = new SkipRule("r1", "Ads", true, SkipRule.Type.BETWEEN, 10_000, 120_000,
@@ -260,5 +272,58 @@ public class ChaptersFragmentSkipMarkerTest {
         assertEquals(context.getString(R.string.audio_skip_playback_edit_start_marker), menu.getItem(0).getTitle());
         assertEquals(context.getString(R.string.audio_skip_playback_edit_end_marker), menu.getItem(1).getTitle());
         assertEquals(context.getString(R.string.audio_skip_playback_open_rule_settings), menu.getItem(2).getTitle());
+    }
+
+    @Test
+    public void formatAnalysisStatusShowsMergedPercentAcrossDisjointRanges() {
+        Context context = new ContextThemeWrapper(
+                ApplicationProvider.getApplicationContext(), R.style.Theme_AntennaPod_Light);
+        SkipAnalysisSnapshot starting = new SkipAnalysisSnapshot("1", "2", SkipAnalysisStatus.ANALYZING, 1,
+                "id", 100_000, Collections.emptyList(), Collections.emptyList(), null, 1);
+        assertEquals(context.getString(R.string.audio_skip_playback_analyzing),
+                ChaptersFragment.formatAnalysisStatus(context, starting));
+
+        SkipAnalysisSnapshot disjointNoSkips = new SkipAnalysisSnapshot("1", "2", SkipAnalysisStatus.ANALYZING, 1,
+                "id", 100_000, Arrays.asList(new SkipCoverage(0, 25_000), new SkipCoverage(75_000, 100_000)),
+                Collections.emptyList(), null, 1);
+        assertEquals(context.getString(R.string.audio_skip_playback_analyzing_progress, 50),
+                ChaptersFragment.formatAnalysisStatus(context, disjointNoSkips));
+
+        SkipOccurrence occ = new SkipOccurrence("r1", 10_000, 20_000, 0.95f);
+        SkipAnalysisSnapshot disjointWithSkip = new SkipAnalysisSnapshot("1", "2", SkipAnalysisStatus.ANALYZING, 1,
+                "id", 100_000, Arrays.asList(new SkipCoverage(0, 25_000), new SkipCoverage(75_000, 100_000)),
+                Collections.singletonList(occ), null, 1);
+        assertEquals(context.getString(R.string.audio_skip_playback_analyzing_progress_with_skips, 50, 1),
+                ChaptersFragment.formatAnalysisStatus(context, disjointWithSkip));
+    }
+
+    @Test
+    public void skipSubscriptionResubscribesWhenStreamingSourceBecomesUnavailable() {
+        FeedMedia localMedia = new FeedMedia(null, "https://example.com/a.mp3", 0, "audio/mpeg");
+        localMedia.setDownloaded(true, 1_000L);
+        localMedia.setLocalFileUrl("/storage/emulated/0/ep.mp3");
+        Uri localUri = Uri.parse("/storage/emulated/0/ep.mp3");
+        Uri streamUri = Uri.parse("skip-cache://stream-chapter");
+
+        assertFalse(ChaptersFragment.shouldResubscribeSkipAnalysisSource(localMedia, localUri));
+        assertTrue(ChaptersFragment.shouldResubscribeSkipAnalysisSource(localMedia, streamUri));
+        assertTrue(ChaptersFragment.shouldResubscribeSkipAnalysisSource(localMedia, null));
+
+        FeedMedia streamingMedia = new FeedMedia(null, "https://example.com/b.mp3", 0, "audio/mpeg");
+        StreamingSourceShadow.availableUri = streamUri;
+        assertFalse(ChaptersFragment.shouldResubscribeSkipAnalysisSource(streamingMedia, streamUri));
+        StreamingSourceShadow.availableUri = null;
+        assertTrue(ChaptersFragment.shouldResubscribeSkipAnalysisSource(streamingMedia, streamUri));
+        assertTrue(ChaptersFragment.shouldResubscribeSkipAnalysisSource(streamingMedia, localUri));
+    }
+
+    @Implements(SkipStreamingSource.class)
+    public static class StreamingSourceShadow {
+        private static volatile Uri availableUri;
+
+        @Implementation
+        protected static boolean isAvailable(Uri uri) {
+            return uri != null && uri.equals(availableUri);
+        }
     }
 }

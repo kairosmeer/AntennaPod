@@ -3,6 +3,9 @@ package de.danoeh.antennapod.playback.service.skip;
 import android.content.Context;
 import android.net.Uri;
 import androidx.test.core.app.ApplicationProvider;
+import androidx.work.Configuration;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
 import de.danoeh.antennapod.model.feed.Feed;
 import de.danoeh.antennapod.model.feed.FeedItem;
 import de.danoeh.antennapod.model.feed.FeedMedia;
@@ -349,6 +352,102 @@ public class SkipManagerTest {
         assertTrue(scheduler.hasEnabledRules(context, feedId));
         scheduler.removeFeed(context, feedId);
         assertFalse(scheduler.hasEnabledRules(context, feedId));
+    }
+
+    @Test
+    public void schedulerEnqueuesDownloadedEpisodesAndFeedEpisodesWithWorkManager() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        UserPreferences.init(context);
+        PodDBAdapter.init(context);
+        PodDBAdapter.deleteDatabase();
+        try {
+            WorkManager.initialize(context, new Configuration.Builder().build());
+        } catch (IllegalStateException alreadyInitialized) {
+        }
+        File downloadedFile = new File(context.getCacheDir(), "sched-" + UUID.randomUUID() + ".mp3");
+        assertTrue(downloadedFile.createNewFile());
+        try {
+            Feed feed = new Feed("https://example.com/sched-feed.xml", null, "Sched Feed");
+            FeedItem downloadedItem = new FeedItem(0, "Downloaded", "sched-1", "https://example.com/ep1",
+                    new Date(), FeedItem.UNPLAYED, feed);
+            FeedMedia downloadedMedia = new FeedMedia(downloadedItem, "https://example.com/ep1.mp3",
+                    1024, "audio/mpeg");
+            downloadedMedia.setDownloaded(true, System.currentTimeMillis());
+            downloadedMedia.setLocalFileUrl(downloadedFile.getAbsolutePath());
+            downloadedItem.setMedia(downloadedMedia);
+
+            FeedItem streamedItem = new FeedItem(0, "Streamed", "sched-2", "https://example.com/ep2",
+                    new Date(), FeedItem.UNPLAYED, feed);
+            FeedMedia streamedMedia = new FeedMedia(streamedItem, "https://example.com/ep2.mp3",
+                    1024, "audio/mpeg");
+            streamedItem.setMedia(streamedMedia);
+
+            feed.setItems(new ArrayList<>(Arrays.asList(downloadedItem, streamedItem)));
+            PodDBAdapter adapter = PodDBAdapter.getInstance();
+            adapter.open();
+            adapter.setCompleteFeed(feed);
+            adapter.close();
+
+            String feedId = String.valueOf(feed.getId());
+            SkipManager manager = SkipManager.getInstance(context);
+            manager.saveRule(feedId, disabledRule().withEnabled(true));
+
+            SkipAnalysisSchedulerImpl scheduler = new SkipAnalysisSchedulerImpl();
+            scheduler.enqueueFeed(context, feed.getId());
+
+            WorkManager workManager = WorkManager.getInstance(context);
+            assertEquals(1, workManager.getWorkInfosForUniqueWork(
+                    "audioSkipAnalysisFeed:" + feed.getId()).get(5, TimeUnit.SECONDS).size());
+            assertTrue(workManager.getWorkInfosForUniqueWork(
+                    "audioSkipAnalysis:" + downloadedMedia.getId()).get(5, TimeUnit.SECONDS).isEmpty());
+            assertTrue(workManager.getWorkInfosForUniqueWork(
+                    "audioSkipAnalysis:" + streamedMedia.getId()).get(5, TimeUnit.SECONDS).isEmpty());
+
+            scheduler.enqueue(context, downloadedMedia.getId());
+            assertEquals(1, workManager.getWorkInfosForUniqueWork(
+                    "audioSkipAnalysis:" + downloadedMedia.getId()).get(5, TimeUnit.SECONDS).size());
+            scheduler.remove(context, downloadedMedia.getId(), feedId, String.valueOf(downloadedItem.getId()));
+            assertEquals(WorkInfo.State.CANCELLED, workManager.getWorkInfosForUniqueWork(
+                    "audioSkipAnalysis:" + downloadedMedia.getId()).get(5, TimeUnit.SECONDS).get(0).getState());
+
+            scheduler.removeFeed(context, feedId);
+            assertEquals(WorkInfo.State.CANCELLED, workManager.getWorkInfosForUniqueWork(
+                    "audioSkipAnalysisFeed:" + feed.getId()).get(5, TimeUnit.SECONDS).get(0).getState());
+        } finally {
+            assertTrue(downloadedFile.delete());
+        }
+    }
+
+    @Test
+    public void durableAnalysisFilesAreCleanedOnRemoveAnalysisRuleUpdateAndFeedDelete() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        SkipManager manager = SkipManager.createForTest(context);
+        SkipAnalysisCache durable = SkipAnalysisCache.durable(context.getFilesDir());
+        String feedId = UUID.randomUUID().toString();
+        SkipRule rule = disabledRule().withEnabled(true);
+        manager.saveRule(feedId, rule);
+
+        SkipAnalysisCache.Entry rev1Entry = new SkipAnalysisCache.Entry("source:1:1", 1, 60_000,
+                Collections.singletonList(new SkipCoverage(0, 60_000)), Collections.emptyList());
+        durable.write(feedId, "ep1", rev1Entry);
+        durable.write(feedId, "ep2", rev1Entry);
+        assertTrue(durable.read(feedId, "ep1") != null);
+        assertTrue(durable.read(feedId, "ep2") != null);
+
+        manager.removeAnalysis(feedId, "ep1");
+        assertTrue(durable.read(feedId, "ep1") == null);
+        assertTrue(durable.read(feedId, "ep2") != null);
+
+        manager.saveRule(feedId, rule);
+        assertTrue(durable.read(feedId, "ep2") == null);
+
+        SkipAnalysisCache.Entry rev2Entry = new SkipAnalysisCache.Entry("source:1:1", 2, 60_000,
+                Collections.singletonList(new SkipCoverage(0, 60_000)), Collections.emptyList());
+        durable.write(feedId, "ep2", rev2Entry);
+        assertTrue(durable.read(feedId, "ep2") != null);
+
+        manager.deleteRulesForFeed(feedId);
+        assertTrue(durable.read(feedId, "ep2") == null);
     }
 
     @Test

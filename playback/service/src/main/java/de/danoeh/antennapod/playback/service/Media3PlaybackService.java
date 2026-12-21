@@ -213,7 +213,7 @@ public class Media3PlaybackService extends MediaLibraryService {
             @Override
             public void setPlaybackSpeed(float speed) {
                 super.setPlaybackSpeed(speed);
-                updateStreamingSkipPosition(getCurrentPosition(), speed);
+                updateStreamingSkipPosition(Math.max(0, getCurrentPosition()), speed);
                 PlaybackPreferences.setCurrentlyPlayingTemporaryPlaybackSpeed(speed);
                 EventBus.getDefault().post(new SpeedChangedEvent(speed));
             }
@@ -439,6 +439,7 @@ public class Media3PlaybackService extends MediaLibraryService {
             }
             if (playbackState == Player.STATE_READY && currentPlayable != null) {
                 startSkipAnalysis(currentPlayable);
+                updateStreamingSkipPosition();
             }
             if (currentPlayable != null) {
                 setupBufferObserver();
@@ -723,7 +724,7 @@ public class Media3PlaybackService extends MediaLibraryService {
         skipAnalysisSource = audioUri;
         SkipManager manager = SkipManager.getInstance(this);
         skipTask = manager.analyzeForPlayback(feedId, episodeId, audioUri, duration,
-                player.getCurrentPosition(), getBufferedPosition(), SkipPriority.CURRENT_PLAYBACK);
+                Math.max(0, player.getCurrentPosition()), getBufferedPosition(), SkipPriority.CURRENT_PLAYBACK);
         if (SkipStreamingSource.isStreaming(audioUri)) {
             setupSkipAnalysisObserver();
         }
@@ -746,7 +747,7 @@ public class Media3PlaybackService extends MediaLibraryService {
         }
         skipTask = SkipManager.getInstance(this).analyzeForPlayback(
                 String.valueOf(media.getItem().getFeed().getId()), String.valueOf(media.getItem().getId()),
-                audioUri, duration, player.getCurrentPosition(), getBufferedPosition(),
+                audioUri, duration, Math.max(0, player.getCurrentPosition()), getBufferedPosition(),
                 SkipPriority.CURRENT_PLAYBACK);
     }
 
@@ -847,13 +848,14 @@ public class Media3PlaybackService extends MediaLibraryService {
     }
 
     private void handleSeek(long positionMs) {
-        previousSkipPosition = positionMs;
-        updateStreamingSkipPosition(positionMs, player.getPlaybackParameters().speed, true);
+        long targetPositionMs = Math.max(0, positionMs);
+        previousSkipPosition = targetPositionMs;
+        updateStreamingSkipPosition(targetPositionMs, player.getPlaybackParameters().speed, true);
         if (!internalSeek && isCurrentPlayableMediaItem()) {
-            SkipPlaybackDecision.onUserSeek(skipOccurrences, positionMs, skipDecisionState);
+            SkipPlaybackDecision.onUserSeek(skipOccurrences, targetPositionMs, skipDecisionState);
             if (skipFeedId != null && skipEpisodeId != null) {
                 SkipManager.getInstance(this).reprioritize(
-                        skipFeedId, skipEpisodeId, positionMs, SkipPriority.CURRENT_PLAYBACK);
+                        skipFeedId, skipEpisodeId, targetPositionMs, SkipPriority.CURRENT_PLAYBACK);
             }
         }
     }
@@ -871,7 +873,8 @@ public class Media3PlaybackService extends MediaLibraryService {
 
     private void updateStreamingSkipPosition() {
         if (player != null) {
-            updateStreamingSkipPosition(player.getCurrentPosition(), player.getPlaybackParameters().speed);
+            updateStreamingSkipPosition(Math.max(0, player.getCurrentPosition()),
+                    player.getPlaybackParameters().speed);
         }
     }
 

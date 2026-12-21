@@ -102,6 +102,46 @@ public class FeedDatabaseWriterTest {
     }
 
     @Test
+    public void deletingFeedItemsWithDetachedMediaResolvesItemAndRemovesSkipAnalysis() throws Exception {
+        Feed feed = createFeed();
+        FeedItem item = createItem("detached-item", "Detached Item", feed);
+        feed.getItems().add(item);
+        PodDBAdapter adapter = PodDBAdapter.getInstance();
+        adapter.open();
+        adapter.setCompleteFeed(feed);
+        adapter.close();
+
+        FeedMedia detached = new FeedMedia(null, item.getMedia().getDownloadUrl(), 1024, "audio/mpeg");
+        detached.setId(item.getMedia().getId());
+        FeedItem detachedItem = new FeedItem(item.getId(), item.getTitle(), item.getItemIdentifier(),
+                item.getLink(), item.getPubDate(), FeedItem.UNPLAYED, feed);
+        detachedItem.setMedia(detached);
+        AtomicReference<String> feedId = new AtomicReference<>();
+        AtomicReference<String> episodeId = new AtomicReference<>();
+        DownloadServiceInterface.setImpl(new DownloadServiceInterfaceStub());
+        SkipAnalysisScheduler.setImpl(new SkipAnalysisScheduler() {
+            @Override
+            public void enqueue(Context context, long mediaId) {
+            }
+
+            @Override
+            public void remove(Context context, long mediaId, String removedFeedId, String removedEpisodeId) {
+                feedId.set(removedFeedId);
+                episodeId.set(removedEpisodeId);
+            }
+        });
+        try {
+            DBWriter.deleteFeedItems(context, Collections.singletonList(detachedItem)).get();
+        } finally {
+            SkipAnalysisScheduler.setImpl(null);
+            DownloadServiceInterface.setImpl(null);
+        }
+
+        assertEquals(String.valueOf(feed.getId()), feedId.get());
+        assertEquals(String.valueOf(item.getId()), episodeId.get());
+    }
+
+    @Test
     public void deletingFeedRemovesSkipRules() throws Exception {
         Feed feed = createFeed();
         FeedItem item = createItem("item", "Item", feed);

@@ -48,6 +48,41 @@ final class SkipAudioDecoder {
                 startMs, MAX_HISTORY_MS));
     }
 
+    static long probeDurationMs(Context context, Uri uri) {
+        if (context == null || uri == null || SkipStreamingSource.isStreaming(uri)) {
+            return 0;
+        }
+        DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory();
+        extractorsFactory.setConstantBitrateSeekingEnabled(true);
+        extractorsFactory.setMp3ExtractorFlags(Mp3Extractor.FLAG_DISABLE_ID3_METADATA);
+        MediaExtractorCompat extractor = new MediaExtractorCompat(
+                extractorsFactory, new DefaultDataSource.Factory(context));
+        try {
+            if (uri.getScheme() == null || "file".equals(uri.getScheme())) {
+                if (uri.getPath() == null) {
+                    return 0;
+                }
+                extractor.setDataSource(uri.getPath());
+            } else {
+                extractor.setDataSource(context, uri, Collections.emptyMap());
+            }
+            int audioTrack = findAudioTrack(extractor);
+            if (audioTrack < 0) {
+                return 0;
+            }
+            MediaFormat format = extractor.getTrackFormat(audioTrack);
+            if (!format.containsKey(MediaFormat.KEY_DURATION)) {
+                return 0;
+            }
+            long durationUs = format.getLong(MediaFormat.KEY_DURATION);
+            return durationUs > 0 ? durationUs / 1_000 : 0;
+        } catch (IOException | RuntimeException ignored) {
+            return 0;
+        } finally {
+            extractor.release();
+        }
+    }
+
     static DecodedAudio decode(Context context, Uri uri, long startMs, long endMs)
             throws IOException, InterruptedException {
         return decode(context, uri, startMs, endMs, false, false);
@@ -278,6 +313,21 @@ final class SkipAudioDecoder {
                         ? startMs : Math.max(0, startMs - 500);
                 extractor.seekTo(seekStartMs * 1_000, MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC);
                 checkStreamingSource();
+                if (streamingSource == null || fetchMissing) {
+                    long sampleTimeUs = extractor.getSampleTime();
+                    long backoffMs = 2_000;
+                    for (int attempt = 0; attempt < 16 && sampleTimeUs > startMs * 1_000
+                            && seekStartMs > 0; attempt++) {
+                        checkInterrupted();
+                        long overshootMs = Math.max(1_000, sampleTimeUs / 1_000 - startMs);
+                        backoffMs = Math.max(backoffMs, overshootMs * 2);
+                        seekStartMs = Math.max(0, seekStartMs - backoffMs);
+                        extractor.seekTo(seekStartMs * 1_000, MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC);
+                        checkStreamingSource();
+                        sampleTimeUs = extractor.getSampleTime();
+                        backoffMs = Math.min(backoffMs * 2, 120_000);
+                    }
+                }
                 debug("start codec=" + codecName + " requestMs=" + startMs + " seekMs=" + seekStartMs
                         + " firstInputPtsUs=" + extractor.getSampleTime() + " inputRate=" + sampleRate
                         + " inputChannels=" + channels + " inputDelay=" + encoderDelayFrames

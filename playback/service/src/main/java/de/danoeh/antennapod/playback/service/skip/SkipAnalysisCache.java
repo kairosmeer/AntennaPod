@@ -24,10 +24,18 @@ final class SkipAnalysisCache {
     }
 
     SkipAnalysisCache(File cacheDirectory, int maxEntries) {
-        if (maxEntries <= 0) {
+        this(cacheDirectory, maxEntries, true);
+    }
+
+    static SkipAnalysisCache durable(File storageDirectory) {
+        return new SkipAnalysisCache(storageDirectory, 0, false);
+    }
+
+    private SkipAnalysisCache(File cacheDirectory, int maxEntries, boolean enforceLimit) {
+        if (enforceLimit && maxEntries <= 0) {
             throw new IllegalArgumentException("Max cache entries must be positive");
         }
-        this.maxEntries = maxEntries;
+        this.maxEntries = enforceLimit ? maxEntries : 0;
         directory = new File(cacheDirectory, "skip-analysis");
         if (!directory.exists() && !directory.mkdirs()) {
             throw new IllegalStateException("Cannot create skip analysis directory");
@@ -78,7 +86,8 @@ final class SkipAnalysisCache {
                 }
             }
             return new Entry(object.optString("sourceIdentity", null), object.optLong("rulesRevision", 0),
-                    durationMs, requestedDurationMs, reachedEof, coverage, hits);
+                    durationMs, requestedDurationMs, reachedEof,
+                    SkipManager.mergeCoverage(coverage, Collections.emptyList()), hits);
         } catch (JSONException | RuntimeException error) {
             throw new IOException("Cannot read skip analysis cache", error);
         }
@@ -88,14 +97,16 @@ final class SkipAnalysisCache {
         JSONObject object = new JSONObject();
         JSONArray coverage = new JSONArray();
         JSONArray hits = new JSONArray();
+        List<SkipCoverage> normalizedCoverage = SkipManager.mergeCoverage(entry.coverage, Collections.emptyList());
         try {
             object.put("version", VERSION);
+            object.put("feedId", feedId);
             object.put("sourceIdentity", entry.sourceIdentity);
             object.put("rulesRevision", entry.rulesRevision);
             object.put("durationMs", entry.durationMs);
             object.put("requestedDurationMs", entry.requestedDurationMs);
             object.put("eof", entry.reachedEof);
-            for (SkipCoverage range : entry.coverage) {
+            for (SkipCoverage range : normalizedCoverage) {
                 JSONArray values = new JSONArray();
                 values.put(range.startMs);
                 values.put(range.endMs);
@@ -117,10 +128,15 @@ final class SkipAnalysisCache {
         }
         File target = fileFor(feedId, episodeId);
         atomicWrite(target, object.toString());
-        evictOverflow(target);
+        if (maxEntries > 0) {
+            evictOverflow(target);
+        }
     }
 
     private void evictOverflow(File protectedFile) {
+        if (maxEntries <= 0) {
+            return;
+        }
         File[] files = directory.listFiles();
         if (files == null || files.length <= maxEntries) {
             return;
@@ -150,7 +166,41 @@ final class SkipAnalysisCache {
     }
 
     synchronized void delete(String feedId, String episodeId) throws IOException {
-        File file = fileFor(feedId, episodeId);
+        deleteFile(fileFor(feedId, episodeId));
+    }
+
+    File getDirectory() {
+        return directory;
+    }
+
+    synchronized void deleteFeed(String feedId) throws IOException {
+        deleteFeedBeforeRevision(feedId, -1);
+    }
+
+    synchronized void deleteFeedBeforeRevision(String feedId, long minRevisionToKeep) throws IOException {
+        File[] files = directory.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File candidate : files) {
+            if (!candidate.isFile() || !candidate.getName().endsWith(".json")) {
+                continue;
+            }
+            try {
+                JSONObject object = new JSONObject(readFile(candidate));
+                if (!feedId.equals(object.optString("feedId", null))) {
+                    continue;
+                }
+                long revision = object.optLong("rulesRevision", 0);
+                if (minRevisionToKeep < 0 || revision < minRevisionToKeep) {
+                    deleteFile(candidate);
+                }
+            } catch (IOException | JSONException expected) {
+            }
+        }
+    }
+
+    private static void deleteFile(File file) throws IOException {
         File temporary = new File(file.getPath() + ".tmp");
         if (temporary.exists() && !temporary.delete()) {
             throw new IOException("Cannot delete skip analysis cache");

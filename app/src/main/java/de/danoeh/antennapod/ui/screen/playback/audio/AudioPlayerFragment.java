@@ -331,7 +331,9 @@ public class AudioPlayerFragment extends Fragment implements
                 sbPosition.setSecondaryProgress(0);
             }
             updateUi();
-            subscribeToSkipAnalysis();
+            if (shouldResubscribeSkipAnalysis(media, mediaChanged)) {
+                subscribeToSkipAnalysis();
+            }
             if (media.getChapters() == null) {
                 loadChapters(media);
             }
@@ -360,6 +362,24 @@ public class AudioPlayerFragment extends Fragment implements
         boolean isPlaying = PlaybackServiceInterface.isPlaying
                 && PlaybackPreferences.getCurrentPlayerStatus() == PlaybackPreferences.PLAYER_STATUS_PLAYING;
         butPlay.setIsShowPlay(!isPlaying);
+    }
+
+    private boolean shouldResubscribeSkipAnalysis(FeedMedia media, boolean mediaChanged) {
+        if (mediaChanged || skipSubscription == null || skipAnalysisSource == null) {
+            return true;
+        }
+        return shouldResubscribeSkipAnalysisSource(media, skipAnalysisSource);
+    }
+
+    static boolean shouldResubscribeSkipAnalysisSource(@Nullable FeedMedia media, @Nullable Uri activeSource) {
+        if (media == null || activeSource == null) {
+            return true;
+        }
+        if (media.localFileAvailable() && media.getLocalFileUrl() != null) {
+            return !Uri.parse(media.getLocalFileUrl()).equals(activeSource);
+        }
+        return !SkipStreamingSource.isStreaming(activeSource)
+                || !SkipStreamingSource.isAvailable(activeSource);
     }
 
     private void subscribeToSkipAnalysis() {
@@ -411,8 +431,14 @@ public class AudioPlayerFragment extends Fragment implements
     }
 
     private void refreshSkipAnalysisSource() {
-        if (currentMedia == null || skipSubscription != null || skipFeedId == null || skipEpisodeId == null
+        if (currentMedia == null || skipFeedId == null || skipEpisodeId == null
                 || getActivity() == null) {
+            return;
+        }
+        if (skipSubscription != null) {
+            if (shouldResubscribeSkipAnalysisSource(currentMedia, skipAnalysisSource)) {
+                subscribeToSkipAnalysis();
+            }
             return;
         }
         final FeedMedia observedMedia = currentMedia;
@@ -486,7 +512,7 @@ public class AudioPlayerFragment extends Fragment implements
         skipAnalysisSource = sourceUri;
         skipAnalysisDuration = Math.max(durationMs, 0);
         SkipManager manager = SkipManager.getInstance(requireContext());
-        if (skipAnalysisDuration > 0 && !SkipStreamingSource.isStreaming(sourceUri)) {
+        if (!SkipStreamingSource.isStreaming(sourceUri)) {
             manager.restoreAnalysis(skipFeedId, skipEpisodeId, sourceUri, skipAnalysisDuration);
         }
         SkipAnalysisSnapshot initialSnapshot = manager.getSnapshot(skipFeedId, skipEpisodeId);
@@ -538,14 +564,25 @@ public class AudioPlayerFragment extends Fragment implements
                 || !snapshot.occurrences.isEmpty() || !snapshot.detections.isEmpty());
         CharSequence accessibilityDescription;
         if (snapshot.status == SkipAnalysisStatus.ANALYZING) {
+            int percent = snapshot.getCoveragePercent();
             if (!snapshot.occurrences.isEmpty()) {
-                skipAnalysisButton.setText(getString(R.string.audio_skip_playback_analyzing_with_skips_short,
-                        snapshot.occurrences.size()));
-                accessibilityDescription = getString(R.string.audio_skip_playback_analyzing_with_skips,
-                        snapshot.occurrences.size());
+                skipAnalysisButton.setText(percent > 0
+                        ? getString(R.string.audio_skip_playback_analyzing_progress_with_skips_short,
+                                percent, snapshot.occurrences.size())
+                        : getString(R.string.audio_skip_playback_analyzing_with_skips_short,
+                                snapshot.occurrences.size()));
+                accessibilityDescription = percent > 0
+                        ? getString(R.string.audio_skip_playback_analyzing_progress_with_skips,
+                                percent, snapshot.occurrences.size())
+                        : getString(R.string.audio_skip_playback_analyzing_with_skips,
+                                snapshot.occurrences.size());
             } else {
-                skipAnalysisButton.setText(getString(R.string.audio_skip_playback_analyzing_short));
-                accessibilityDescription = getString(R.string.audio_skip_playback_analyzing);
+                skipAnalysisButton.setText(percent > 0
+                        ? getString(R.string.audio_skip_playback_analyzing_progress_short, percent)
+                        : getString(R.string.audio_skip_playback_analyzing_short));
+                accessibilityDescription = percent > 0
+                        ? getString(R.string.audio_skip_playback_analyzing_progress, percent)
+                        : getString(R.string.audio_skip_playback_analyzing);
             }
         } else if (snapshot.status == SkipAnalysisStatus.WAITING_FOR_AUDIO) {
             if (!snapshot.occurrences.isEmpty()) {

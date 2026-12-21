@@ -984,6 +984,124 @@ public class SkipStreamingAnalysisTest {
         }
     }
 
+    @Test
+    public void seekingForwardAndBackwardInStreamPreservesAllRangesAndOccurrences() throws Exception {
+        String streamFeedId = UUID.randomUUID().toString();
+        float[] marker = randomAudio(16_384, 191);
+        manager.saveRule(streamFeedId, fixedRule(marker));
+        AudioDecoderShadow.audio = new float[180_000 * 8];
+        System.arraycopy(marker, 0, AudioDecoderShadow.audio, 8_000 * 8, marker.length);
+        System.arraycopy(marker, 0, AudioDecoderShadow.audio, 128_000 * 8, marker.length);
+        Uri source = Uri.parse("skip-cache://stream-seek-preserve");
+        String episodeId = "stream-seek-preserve";
+
+        CountDownLatch initialReady = new CountDownLatch(1);
+        CountDownLatch afterForwardReady = new CountDownLatch(1);
+        CountDownLatch afterBackExtendedReady = new CountDownLatch(1);
+        CountDownLatch fullReady = new CountDownLatch(1);
+        AtomicBoolean coverageRegressed = new AtomicBoolean();
+        AtomicReference<Long> maxCovered = new AtomicReference<>(0L);
+        AtomicReference<SkipAnalysisSnapshot> latest = new AtomicReference<>();
+
+        try (SkipSubscription subscription = manager.observe(streamFeedId, episodeId, snapshot -> {
+            latest.set(snapshot);
+            long covered = snapshot.getCoveredDurationMs();
+            if (covered < maxCovered.get()) {
+                coverageRegressed.set(true);
+            } else {
+                maxCovered.set(covered);
+            }
+            if (snapshot.status == SkipAnalysisStatus.WINDOW_READY) {
+                if (snapshot.coverage.size() == 1 && covered >= 60_000) {
+                    initialReady.countDown();
+                } else if (snapshot.coverage.size() == 2 && covered >= 90_000 && snapshot.occurrences.size() == 2) {
+                    afterForwardReady.countDown();
+                    if (covered >= 120_000) {
+                        afterBackExtendedReady.countDown();
+                    }
+                }
+            } else if (snapshot.status == SkipAnalysisStatus.READY) {
+                fullReady.countDown();
+            }
+        })) {
+            SkipTask task = manager.analyzeForPlayback(streamFeedId, episodeId, source, 180_000,
+                    0, 60_000, SkipPriority.CURRENT_PLAYBACK);
+            assertTrue(initialReady.await(5, TimeUnit.SECONDS));
+            assertEquals(1, latest.get().occurrences.size());
+            assertEquals(8_000, latest.get().occurrences.get(0).startMs, SkipFingerprint.HOP_MS);
+
+            assertTrue(manager.updateStreamingPosition(streamFeedId, episodeId, 120_000, 1, 150_000, true));
+            assertTrue(afterForwardReady.await(5, TimeUnit.SECONDS));
+            assertEquals(2, latest.get().coverage.size());
+            assertEquals(0, latest.get().coverage.get(0).startMs);
+            assertEquals(60_000, latest.get().coverage.get(0).endMs);
+            assertEquals(120_000, latest.get().coverage.get(1).startMs);
+            assertEquals(150_000, latest.get().coverage.get(1).endMs);
+            assertEquals(2, latest.get().occurrences.size());
+            assertEquals(8_000, latest.get().occurrences.get(0).startMs, SkipFingerprint.HOP_MS);
+            assertEquals(128_000, latest.get().occurrences.get(1).startMs, SkipFingerprint.HOP_MS);
+
+            assertTrue(manager.updateStreamingPosition(streamFeedId, episodeId, 20_000, 1, 20_000, true));
+            assertTrue(manager.updateStreamingPosition(streamFeedId, episodeId, 20_000, 1, 90_000, false));
+            assertTrue(afterBackExtendedReady.await(5, TimeUnit.SECONDS));
+            assertEquals(2, latest.get().coverage.size());
+            assertEquals(0, latest.get().coverage.get(0).startMs);
+            assertEquals(90_000, latest.get().coverage.get(0).endMs);
+            assertEquals(120_000, latest.get().coverage.get(1).startMs);
+            assertEquals(150_000, latest.get().coverage.get(1).endMs);
+            assertEquals(2, latest.get().occurrences.size());
+
+            assertTrue(manager.updateStreamingPosition(streamFeedId, episodeId, 90_000, 1, 180_000, true));
+            assertTrue(fullReady.await(5, TimeUnit.SECONDS));
+            assertFalse(coverageRegressed.get());
+            assertTrue(task.isDone());
+            assertEquals(1, latest.get().coverage.size());
+            assertEquals(0, latest.get().coverage.get(0).startMs);
+            assertEquals(180_000, latest.get().coverage.get(0).endMs);
+            assertEquals(2, latest.get().occurrences.size());
+        }
+    }
+
+    @Test
+    public void streamDurationRefinementOnSeekDoesNotEraseAnalyzedCoverage() throws Exception {
+        String streamFeedId = UUID.randomUUID().toString();
+        float[] marker = randomAudio(4_000, 197);
+        manager.saveRule(streamFeedId, fixedRule(marker));
+        AudioDecoderShadow.audio = new float[181_000 * 8];
+        System.arraycopy(marker, 0, AudioDecoderShadow.audio, 12_000 * 8, marker.length);
+        System.arraycopy(marker, 0, AudioDecoderShadow.audio, 125_000 * 8, marker.length);
+        Uri source = Uri.parse("skip-cache://stream-duration-refine");
+        String episodeId = "stream-duration-refine";
+
+        CountDownLatch initialReady = new CountDownLatch(1);
+        CountDownLatch refinedReady = new CountDownLatch(1);
+        AtomicReference<SkipAnalysisSnapshot> latest = new AtomicReference<>();
+
+        try (SkipSubscription subscription = manager.observe(streamFeedId, episodeId, snapshot -> {
+            latest.set(snapshot);
+            if (snapshot.status == SkipAnalysisStatus.WINDOW_READY) {
+                if (snapshot.coverage.size() == 1 && snapshot.getCoveredDurationMs() >= 60_000) {
+                    initialReady.countDown();
+                } else if (snapshot.coverage.size() == 2 && snapshot.occurrences.size() == 2) {
+                    refinedReady.countDown();
+                }
+            }
+        })) {
+            SkipTask first = manager.analyzeForPlayback(streamFeedId, episodeId, source, 180_000,
+                    0, 60_000, SkipPriority.CURRENT_PLAYBACK);
+            assertTrue(initialReady.await(5, TimeUnit.SECONDS));
+
+            SkipTask second = manager.analyzeForPlayback(streamFeedId, episodeId, source, 180_400,
+                    120_000, 150_000, SkipPriority.CURRENT_PLAYBACK);
+            assertEquals(first, second);
+            assertTrue(refinedReady.await(5, TimeUnit.SECONDS));
+            assertEquals(2, latest.get().coverage.size());
+            assertEquals(2, latest.get().occurrences.size());
+            assertEquals(12_000, latest.get().occurrences.get(0).startMs, SkipFingerprint.HOP_MS);
+            assertEquals(125_000, latest.get().occurrences.get(1).startMs, SkipFingerprint.HOP_MS);
+        }
+    }
+
     private static SkipRule fixedRule() {
         int[] hashes = new int[61];
         Arrays.fill(hashes, 0x456789ab);

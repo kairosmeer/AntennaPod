@@ -204,4 +204,87 @@ public class SkipStorageTest {
         assertTrue(cache.read(feedId, "ep3") != null);
         assertTrue(cache.read(feedId, "ep4") != null);
     }
+
+    @Test
+    public void durableCacheDoesNotEvictBeyondDefaultLruLimit() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        File root = new File(context.getFilesDir(), "skip-durable-test-" + UUID.randomUUID());
+        SkipAnalysisCache cache = SkipAnalysisCache.durable(root);
+        String feedId = UUID.randomUUID().toString();
+        SkipAnalysisCache.Entry entry = new SkipAnalysisCache.Entry("source", 1, 10_000,
+                Collections.singletonList(new SkipCoverage(0, 10_000)), Collections.emptyList());
+
+        int count = SkipAnalysisCache.DEFAULT_MAX_ENTRIES + 10;
+        for (int index = 0; index < count; index++) {
+            cache.write(feedId, "ep" + index, entry);
+        }
+
+        assertTrue(cache.read(feedId, "ep0") != null);
+        assertTrue(cache.read(feedId, "ep" + (count - 1)) != null);
+        for (int index = 0; index < count; index++) {
+            cache.delete(feedId, "ep" + index);
+        }
+    }
+
+    @Test
+    public void durableCacheDeletesEntriesForFeedAndStaleRevisions() throws IOException {
+        Context context = ApplicationProvider.getApplicationContext();
+        File root = new File(context.getFilesDir(), "skip-feed-delete-test-" + UUID.randomUUID());
+        SkipAnalysisCache cache = SkipAnalysisCache.durable(root);
+        String feedA = UUID.randomUUID().toString();
+        String feedB = UUID.randomUUID().toString();
+        SkipAnalysisCache.Entry rev1 = new SkipAnalysisCache.Entry("source", 1, 10_000,
+                Collections.singletonList(new SkipCoverage(0, 10_000)), Collections.emptyList());
+        SkipAnalysisCache.Entry rev2 = new SkipAnalysisCache.Entry("source", 2, 10_000,
+                Collections.singletonList(new SkipCoverage(0, 10_000)), Collections.emptyList());
+
+        cache.write(feedA, "ep1", rev1);
+        cache.write(feedA, "ep2", rev2);
+        cache.write(feedB, "ep1", rev1);
+
+        cache.deleteFeedBeforeRevision(feedA, 2);
+        assertNull(cache.read(feedA, "ep1"));
+        assertTrue(cache.read(feedA, "ep2") != null);
+        assertTrue(cache.read(feedB, "ep1") != null);
+
+        cache.deleteFeed(feedA);
+        assertNull(cache.read(feedA, "ep2"));
+        assertTrue(cache.read(feedB, "ep1") != null);
+        cache.delete(feedB, "ep1");
+    }
+
+    @Test
+    public void snapshotCoverageHelpersComputeMergedDurationAndPercentageAcrossDisjointRanges() {
+        SkipAnalysisSnapshot empty = new SkipAnalysisSnapshot("f", "e", SkipAnalysisStatus.ANALYZING, 1,
+                "id", 100_000, Collections.emptyList(), Collections.emptyList(), null, 1);
+        assertEquals(0, empty.getCoveredDurationMs());
+        assertEquals(0, empty.getCoveragePercent());
+        assertFalse(empty.isFullyCovered());
+
+        SkipAnalysisSnapshot disjoint = new SkipAnalysisSnapshot("f", "e", SkipAnalysisStatus.ANALYZING, 1,
+                "id", 100_000, Arrays.asList(new SkipCoverage(60_000, 80_000), new SkipCoverage(0, 30_000)),
+                Collections.emptyList(), null, 1);
+        assertEquals(50_000, disjoint.getCoveredDurationMs());
+        assertEquals(50, disjoint.getCoveragePercent());
+        assertFalse(disjoint.isFullyCovered());
+
+        SkipAnalysisSnapshot overlapping = new SkipAnalysisSnapshot("f", "e", SkipAnalysisStatus.ANALYZING, 1,
+                "id", 100_000, Arrays.asList(new SkipCoverage(0, 40_000), new SkipCoverage(20_000, 60_000)),
+                Collections.emptyList(), null, 1);
+        assertEquals(60_000, overlapping.getCoveredDurationMs());
+        assertEquals(60, overlapping.getCoveragePercent());
+
+        SkipAnalysisSnapshot almostDone = new SkipAnalysisSnapshot("f", "e", SkipAnalysisStatus.ANALYZING, 1,
+                "id", 100_000, Collections.singletonList(new SkipCoverage(0, 99_900)),
+                Collections.emptyList(), null, 1);
+        assertEquals(99, almostDone.getCoveragePercent());
+        assertFalse(almostDone.isFullyCovered());
+
+        SkipAnalysisSnapshot complete = new SkipAnalysisSnapshot("f", "e", SkipAnalysisStatus.READY, 1,
+                "id", 100_000, Collections.singletonList(new SkipCoverage(0, 100_000)),
+                Collections.emptyList(), null, 1);
+        assertEquals(100_000, complete.getCoveredDurationMs());
+        assertEquals(100, complete.getCoveragePercent());
+        assertTrue(complete.isFullyCovered());
+    }
 }

@@ -3,6 +3,7 @@ package de.danoeh.antennapod.ui.screen.feed.preferences.audioskip;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Looper;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -13,13 +14,21 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import de.danoeh.antennapod.R;
+import de.danoeh.antennapod.playback.base.SkipAnalysisScheduler;
 import de.danoeh.antennapod.playback.service.skip.AudioFingerprint;
+import de.danoeh.antennapod.playback.service.skip.SkipManager;
 import de.danoeh.antennapod.playback.service.skip.SkipMarker;
 import de.danoeh.antennapod.playback.service.skip.SkipRule;
 import de.danoeh.antennapod.playback.service.skip.SkipSample;
@@ -29,6 +38,7 @@ import de.danoeh.antennapod.storage.preferences.UserPreferences;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -283,5 +293,112 @@ public class AudioSkipRulesUiTest {
                     activity.getIntent().getStringExtra(AudioSkipRulesActivity.EXTRA_EPISODE_URI));
             assertEquals(99L, activity.getIntent().getLongExtra(AudioSkipRulesActivity.EXTRA_EPISODE_ID, -1));
         }
+    }
+
+    @Test
+    public void saveAndDeleteRuleReenqueueFeedAsynchronouslyOnlyWhileEnabledRulesRemain() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        UserPreferences.init(context);
+        long feedId = 7_777L;
+        String feedKey = String.valueOf(feedId);
+        SkipManager manager = SkipManager.getInstance(context);
+        manager.deleteRulesForFeed(feedKey);
+
+        int[] hashes = new int[45];
+        Arrays.fill(hashes, 0x13579bdf);
+        AudioFingerprint fp = new AudioFingerprint(8_000, 64, 32, hashes);
+        SkipRule rule1 = new SkipRule("r1", "Intro", true, SkipRule.Type.FIXED, 0, 0,
+                SkipRule.MissingEndBehavior.UNTOUCHED, 0, 5_000, 0, 0,
+                Collections.singletonList(new SkipSample("s1", SkipMarker.START, 1_500, 0, fp)));
+        SkipRule rule2 = new SkipRule("r2", "Outro", true, SkipRule.Type.FIXED, 0, 0,
+                SkipRule.MissingEndBehavior.UNTOUCHED, 0, 5_000, 0, 0,
+                Collections.singletonList(new SkipSample("s2", SkipMarker.START, 1_500, 0, fp)));
+
+        Thread mainThread = Thread.currentThread();
+        AtomicInteger enqueueCalls = new AtomicInteger();
+        AtomicReference<CountDownLatch> enteredLatch = new AtomicReference<>(new CountDownLatch(1));
+        AtomicReference<CountDownLatch> releaseLatch = new AtomicReference<>(new CountDownLatch(1));
+        AtomicReference<Thread> schedulerThread = new AtomicReference<>();
+        AtomicReference<Long> enqueuedFeedId = new AtomicReference<>();
+        SkipAnalysisScheduler.setImpl(new SkipAnalysisScheduler() {
+            @Override
+            public void enqueue(Context ctx, long mediaId) {
+            }
+
+            @Override
+            public void remove(Context ctx, long mediaId, String fId, String epId) {
+            }
+
+            @Override
+            public void enqueueFeed(Context ctx, long fId) {
+                schedulerThread.set(Thread.currentThread());
+                enqueuedFeedId.set(fId);
+                enqueueCalls.incrementAndGet();
+                enteredLatch.get().countDown();
+                try {
+                    releaseLatch.get().await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+
+        Intent intent = AudioSkipRulesActivity.createRulesListIntent(context, feedId, -1, null, -1, -1);
+        try (ActivityController<AudioSkipRulesActivity> controller =
+                     Robolectric.buildActivity(AudioSkipRulesActivity.class, intent).create().start().resume()) {
+            AudioSkipRulesActivity activity = controller.get();
+            CountDownLatch saveCallbackDone = new CountDownLatch(1);
+            activity.saveRule(rule1, saveCallbackDone::countDown);
+            awaitWithMainLooper(saveCallbackDone);
+            assertTrue(enteredLatch.get().await(5, TimeUnit.SECONDS));
+            assertNotSame(mainThread, schedulerThread.get());
+            assertEquals(Long.valueOf(feedId), enqueuedFeedId.get());
+            releaseLatch.get().countDown();
+
+            enteredLatch.set(new CountDownLatch(1));
+            releaseLatch.set(new CountDownLatch(0));
+            CountDownLatch secondSaveDone = new CountDownLatch(1);
+            activity.saveRule(rule2, secondSaveDone::countDown);
+            awaitWithMainLooper(secondSaveDone);
+            assertTrue(enteredLatch.get().await(5, TimeUnit.SECONDS));
+            assertEquals(2, enqueueCalls.get());
+
+            enteredLatch.set(new CountDownLatch(1));
+            activity.deleteRule(rule1);
+            awaitMainLooperUntil(() -> manager.getRules(feedKey).size() == 1);
+            assertTrue(enteredLatch.get().await(5, TimeUnit.SECONDS));
+            assertEquals(3, enqueueCalls.get());
+
+            enteredLatch.set(new CountDownLatch(1));
+            activity.deleteRule(rule2);
+            awaitMainLooperUntil(() -> manager.getRules(feedKey).isEmpty());
+            assertFalse(enteredLatch.get().await(250, TimeUnit.MILLISECONDS));
+            assertEquals(3, enqueueCalls.get());
+        } finally {
+            releaseLatch.get().countDown();
+            SkipAnalysisScheduler.setImpl(null);
+            manager.deleteRulesForFeed(feedKey);
+        }
+    }
+
+    private static void awaitWithMainLooper(CountDownLatch latch) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (latch.getCount() > 0 && System.nanoTime() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            latch.await(20, TimeUnit.MILLISECONDS);
+        }
+        assertEquals(0, latch.getCount());
+    }
+
+    private static void awaitMainLooperUntil(Callable<Boolean> condition) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            if (Boolean.TRUE.equals(condition.call())) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        assertTrue(Boolean.TRUE.equals(condition.call()));
     }
 }

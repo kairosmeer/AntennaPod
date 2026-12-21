@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -39,6 +40,7 @@ import de.danoeh.antennapod.R;
 import de.danoeh.antennapod.playback.service.PlaybackController;
 import de.danoeh.antennapod.playback.service.skip.AudioFingerprint;
 import de.danoeh.antennapod.playback.service.skip.SkipManager;
+import de.danoeh.antennapod.playback.base.SkipAnalysisScheduler;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisSnapshot;
 import de.danoeh.antennapod.playback.service.skip.SkipCoverage;
 import de.danoeh.antennapod.playback.service.skip.SkipDetection;
@@ -56,6 +58,7 @@ import io.reactivex.rxjava3.disposables.CompositeDisposable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
 
 public class AudioSkipRulesActivity extends ToolbarActivity {
+    private static final String TAG = "AudioSkipRulesActivity";
     public static final String EXTRA_FEED_ID = "feedId";
     public static final String EXTRA_PLAYER_ORIGIN = "playerOrigin";
     public static final String EXTRA_EPISODE_ID = "episodeId";
@@ -863,24 +866,46 @@ public class AudioSkipRulesActivity extends ToolbarActivity {
         return null;
     }
 
-    private void saveRule(SkipRule rule, @Nullable Runnable after) {
-        disposables.add(Completable.fromAction(
-                        () -> skipManager.saveRule(String.valueOf(feedId), rule))
+    void saveRule(SkipRule rule, @Nullable Runnable after) {
+        disposables.add(Completable.fromAction(() -> skipManager.saveRule(String.valueOf(feedId), rule))
                 .subscribeOn(Schedulers.computation())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(() -> {
+                    enqueueFeedAnalysisAsync(getApplicationContext(), skipManager, feedId);
                     if (after != null && !isFinishing()) {
                         after.run();
                     }
                 }, this::showError));
     }
 
-    private void deleteRule(SkipRule rule) {
+    void deleteRule(SkipRule rule) {
         disposables.add(Completable.fromAction(
                         () -> skipManager.deleteRule(String.valueOf(feedId), rule.id))
                 .subscribeOn(Schedulers.computation())
                 .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(this::showRules, this::showError));
+                .subscribe(() -> {
+                    enqueueFeedAnalysisAsync(getApplicationContext(), skipManager, feedId);
+                    showRules();
+                }, this::showError));
+    }
+
+    static void enqueueFeedAnalysisAsync(Context context, SkipManager manager, long feedId) {
+        SkipAnalysisScheduler scheduler = SkipAnalysisScheduler.get();
+        if (scheduler == null) {
+            return;
+        }
+        final Context appContext = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
+        final String feedKey = String.valueOf(feedId);
+        Schedulers.io().scheduleDirect(() -> {
+            try {
+                if (manager.hasEnabledRules(feedKey)) {
+                    scheduler.enqueueFeed(appContext, feedId);
+                }
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Unable to enqueue audio skip analysis for feed", error);
+            }
+        });
     }
 
     private void openSampleEditor(SkipMarker marker, int index) {
