@@ -17,6 +17,8 @@ import de.danoeh.antennapod.model.feed.FeedMedia;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisSnapshot;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisStatus;
 import de.danoeh.antennapod.playback.service.skip.SkipCoverage;
+import de.danoeh.antennapod.playback.service.skip.SkipOccurrence;
+import de.danoeh.antennapod.playback.service.skip.SkipRule;
 import de.danoeh.antennapod.playback.service.skip.SkipStreamingSource;
 import org.junit.Before;
 import org.junit.Test;
@@ -138,6 +140,71 @@ public class AudioPlayerFragmentSkipTest {
 
         Canvas canvas = new Canvas(Bitmap.createBitmap(500, 48, Bitmap.Config.ARGB_8888));
         seekBar.draw(canvas);
+    }
+
+    @Test
+    public void offlineRelativeSeekAdjustsAroundSkipZonesForMatchingSnapshot() {
+        Feed feed = new Feed("https://example.com/feed.xml", null, "Test Podcast");
+        feed.setId(3L);
+        FeedItem item = new FeedItem();
+        item.setId(44L);
+        item.setFeed(feed);
+        FeedMedia media = new FeedMedia(item, "https://example.com/ep.mp3", 0, "audio/mpeg");
+        media.setDuration(300_000);
+
+        SkipAnalysisSnapshot matching = new SkipAnalysisSnapshot("3", "44", SkipAnalysisStatus.READY, 1,
+                "local", 300_000, Collections.singletonList(new SkipCoverage(0, 300_000)),
+                Arrays.asList(
+                        new SkipOccurrence("ad", 60_000, 120_000, 1),
+                        new SkipOccurrence("outro", 240_000, 300_000, 1, SkipRule.Type.FINISH)),
+                null, 1);
+
+        media.setPosition(55_000);
+        assertEquals(120_000, AudioPlayerFragment.resolveOfflineRelativeSeekPosition(media, matching, 10_000));
+
+        media.setPosition(125_000);
+        assertEquals(50_000, AudioPlayerFragment.resolveOfflineRelativeSeekPosition(media, matching, -10_000));
+
+        media.setPosition(235_000);
+        assertEquals(300_000, AudioPlayerFragment.resolveOfflineRelativeSeekPosition(media, matching, 10_000));
+
+        SkipAnalysisSnapshot otherEpisode = new SkipAnalysisSnapshot("3", "99", SkipAnalysisStatus.READY, 1,
+                "local", 300_000, Collections.singletonList(new SkipCoverage(0, 300_000)),
+                Collections.singletonList(new SkipOccurrence("ad", 60_000, 120_000, 1)),
+                null, 1);
+        media.setPosition(55_000);
+        assertEquals(65_000, AudioPlayerFragment.resolveOfflineRelativeSeekPosition(media, otherEpisode, 10_000));
+    }
+
+    @Test
+    public void offlineRelativeSeekFinishWithUnknownMediaDurationDoesNotRewindToZero() {
+        Feed feed = new Feed("https://example.com/feed.xml", null, "Test Podcast");
+        feed.setId(3L);
+        FeedItem item = new FeedItem();
+        item.setId(44L);
+        item.setFeed(feed);
+        FeedMedia media = new FeedMedia(item, "https://example.com/ep.mp3", 0, "audio/mpeg");
+        media.setDuration(0);
+
+        SkipAnalysisSnapshot snapshotWithDuration = new SkipAnalysisSnapshot("3", "44", SkipAnalysisStatus.READY, 1,
+                "local", 300_000, Collections.singletonList(new SkipCoverage(0, 300_000)),
+                Collections.singletonList(new SkipOccurrence("outro", 240_000, 300_000, 1, SkipRule.Type.FINISH)),
+                null, 1);
+        media.setPosition(235_000);
+        assertEquals(300_000, AudioPlayerFragment.resolveOfflineRelativeSeekPosition(
+                media, snapshotWithDuration, 10_000));
+
+        SkipAnalysisSnapshot snapshotWithoutDuration = new SkipAnalysisSnapshot("3", "44", SkipAnalysisStatus.READY, 1,
+                "local", 0, Collections.emptyList(),
+                Collections.singletonList(new SkipOccurrence("outro", 240_000, 260_000, 1, SkipRule.Type.FINISH)),
+                null, 1);
+        media.setPosition(235_000);
+        assertEquals(260_000, AudioPlayerFragment.resolveOfflineRelativeSeekPosition(
+                media, snapshotWithoutDuration, 10_000));
+
+        media.setPosition(270_000);
+        assertEquals(270_000, AudioPlayerFragment.resolveOfflineRelativeSeekPosition(
+                media, snapshotWithoutDuration, 10_000));
     }
 
     @Implements(SkipStreamingSource.class)

@@ -166,7 +166,20 @@ public class Media3PlaybackService extends MediaLibraryService {
         });
         initLoudnessEnhancer(exoPlayer.getAudioSessionId());
         Player maybeCastPlayer = CastPlayerWrapper.wrap(exoPlayer, this);
-        player = new ForwardingPlayer(maybeCastPlayer) {
+        player = createForwardingPlayer(maybeCastPlayer);
+        player.addListener(playerListener);
+        mediaSession = new MediaLibraryService.MediaLibrarySession.Builder(this, player, sessionCallback)
+                .setSessionActivity(new MainActivityStarter(this).withOpenPlayer().getPendingIntent())
+                .build();
+        if (isCasting()) {
+            keepServiceRunningWhileCasting();
+            loadCurrentMediaWhileCasting();
+        }
+    }
+
+    @UnstableApi
+    ForwardingPlayer createForwardingPlayer(Player wrappedPlayer) {
+        return new ForwardingPlayer(wrappedPlayer) {
             @Override
             @NonNull
             public Player.Commands getAvailableCommands() {
@@ -220,21 +233,12 @@ public class Media3PlaybackService extends MediaLibraryService {
 
             @Override
             public void seekBack() {
-                seekDeliberately(Math.max(0,
-                        getCurrentPosition() - UserPreferences.getRewindSecs() * 1000L));
+                seekRelative(-UserPreferences.getRewindSecs() * 1000L);
             }
 
             @Override
             public void seekForward() {
-                long duration = getDuration();
-                long target = getCurrentPosition() + UserPreferences.getFastForwardSecs() * 1000L;
-
-                if (duration > 0 && target >= duration) {
-                    handlePlaybackEnded();
-                    return;
-                }
-
-                seekDeliberately(target);
+                seekRelative(UserPreferences.getFastForwardSecs() * 1000L);
             }
 
             @Override
@@ -322,14 +326,6 @@ public class Media3PlaybackService extends MediaLibraryService {
                 handleSeek(getCurrentPosition());
             }
         };
-        player.addListener(playerListener);
-        mediaSession = new MediaLibraryService.MediaLibrarySession.Builder(this, player, sessionCallback)
-                .setSessionActivity(new MainActivityStarter(this).withOpenPlayer().getPendingIntent())
-                .build();
-        if (isCasting()) {
-            keepServiceRunningWhileCasting();
-            loadCurrentMediaWhileCasting();
-        }
     }
 
     @UnstableApi
@@ -914,6 +910,24 @@ public class Media3PlaybackService extends MediaLibraryService {
     private boolean isCurrentPlayableMediaItem() {
         return currentPlayable != null && player != null && player.getCurrentMediaItem() != null
                 && String.valueOf(currentPlayable.getId()).equals(player.getCurrentMediaItem().mediaId);
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private void seekRelative(long deltaMs) {
+        long duration = player.getDuration();
+        List<SkipOccurrence> activeOccurrences = isCurrentSkipSource(currentPlayable)
+                ? skipOccurrences : Collections.emptyList();
+        SkipPlaybackDecision.Decision decision = SkipPlaybackDecision.resolveRelativeSeek(
+                activeOccurrences, player.getCurrentPosition(), deltaMs, duration);
+        if (decision.action == SkipPlaybackDecision.Action.FINISH) {
+            finishForSkip();
+            return;
+        }
+        if (deltaMs > 0 && duration > 0 && decision.targetMs >= duration) {
+            handlePlaybackEnded();
+            return;
+        }
+        seekDeliberately(decision.targetMs);
     }
 
     private void seekDeliberately(long positionMs) {

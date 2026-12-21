@@ -35,6 +35,8 @@ import de.danoeh.antennapod.playback.service.PlaybackServiceStarter;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisSnapshot;
 import de.danoeh.antennapod.playback.service.skip.SkipAnalysisStatus;
 import de.danoeh.antennapod.playback.service.skip.SkipManager;
+import de.danoeh.antennapod.playback.service.skip.SkipOccurrence;
+import de.danoeh.antennapod.playback.service.skip.SkipPlaybackDecision;
 import de.danoeh.antennapod.playback.service.skip.SkipPriority;
 import de.danoeh.antennapod.playback.service.skip.SkipStreamingSource;
 import de.danoeh.antennapod.playback.service.skip.SkipSubscription;
@@ -225,12 +227,13 @@ public class AudioPlayerFragment extends Fragment implements
     private void setupControlButtons() {
         butRev.setOnClickListener(v -> {
             final FeedMedia media = currentMedia;
+            final SkipAnalysisSnapshot snapshot = skipAnalysisSnapshot;
             PlaybackController.bindToMedia3Service(getContext(), controller -> {
                 if (controller.getCurrentMediaItem() != null) {
                     controller.seekBack();
                 } else if (media != null) {
-                    seekWithoutPlaybackService(media,
-                            Math.max(0, media.getPosition() - UserPreferences.getRewindSecs() * 1000));
+                    seekWithoutPlaybackService(media, resolveOfflineRelativeSeekPosition(
+                            media, snapshot, -UserPreferences.getRewindSecs() * 1000L));
                 }
             });
         });
@@ -249,12 +252,13 @@ public class AudioPlayerFragment extends Fragment implements
         });
         butFF.setOnClickListener(v -> {
             final FeedMedia media = currentMedia;
+            final SkipAnalysisSnapshot snapshot = skipAnalysisSnapshot;
             PlaybackController.bindToMedia3Service(getContext(), controller -> {
                 if (controller.getCurrentMediaItem() != null) {
                     controller.seekForward();
                 } else if (media != null) {
-                    seekWithoutPlaybackService(media, Math.min(media.getDuration(),
-                            media.getPosition() + UserPreferences.getFastForwardSecs() * 1000));
+                    seekWithoutPlaybackService(media, resolveOfflineRelativeSeekPosition(
+                            media, snapshot, UserPreferences.getFastForwardSecs() * 1000L));
                 }
             });
         });
@@ -892,6 +896,34 @@ public class AudioPlayerFragment extends Fragment implements
                 .alpha(0f).scaleX(.8f).scaleY(.8f)
                 .setDuration(200)
                 .start();
+    }
+
+    static int resolveOfflineRelativeSeekPosition(FeedMedia media, @Nullable SkipAnalysisSnapshot snapshot,
+                                                  long deltaMs) {
+        List<SkipOccurrence> occurrences = Collections.emptyList();
+        long duration = media.getDuration();
+        if (snapshot != null && media.getItem() != null && media.getItem().getFeed() != null
+                && String.valueOf(media.getItem().getFeed().getId()).equals(snapshot.feedId)
+                && String.valueOf(media.getItem().getId()).equals(snapshot.episodeId)) {
+            occurrences = snapshot.occurrences;
+            if (duration <= 0 && snapshot.durationMs > 0) {
+                duration = snapshot.durationMs;
+            }
+        }
+        SkipPlaybackDecision.Decision decision = SkipPlaybackDecision.resolveRelativeSeek(
+                occurrences, media.getPosition(), deltaMs, duration);
+        long targetMs;
+        if (decision.action == SkipPlaybackDecision.Action.FINISH) {
+            if (duration > 0) {
+                targetMs = duration;
+            } else {
+                long occurrenceEndMs = decision.occurrence != null ? decision.occurrence.endMs : 0;
+                targetMs = Math.max(Math.max(0, media.getPosition()), occurrenceEndMs);
+            }
+        } else {
+            targetMs = duration > 0 ? Math.min(duration, decision.targetMs) : Math.max(0, decision.targetMs);
+        }
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(0, targetMs));
     }
 
     private void seekWithoutPlaybackService(FeedMedia media, int position) {

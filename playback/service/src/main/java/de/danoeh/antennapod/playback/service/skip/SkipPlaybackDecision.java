@@ -130,6 +130,19 @@ public final class SkipPlaybackDecision {
         return Decision.none();
     }
 
+    public static Decision resolveRelativeSeek(List<SkipOccurrence> occurrences, long currentPositionMs,
+                                               long deltaMs, long durationMs) {
+        long basePositionMs = Math.max(0, currentPositionMs);
+        if (deltaMs == 0) {
+            long targetMs = durationMs > 0 ? Math.min(basePositionMs, durationMs) : basePositionMs;
+            return Decision.seekTo(targetMs, null);
+        }
+        if (deltaMs > 0) {
+            return resolveForwardSeek(occurrences, basePositionMs, deltaMs, durationMs);
+        }
+        return resolveBackwardSeek(occurrences, basePositionMs, deltaMs);
+    }
+
     public static boolean isSuppressed(List<SkipOccurrence> occurrences, long positionMs, State state) {
         if (occurrences == null || state == null) {
             return false;
@@ -141,6 +154,86 @@ public final class SkipPlaybackDecision {
             }
         }
         return false;
+    }
+
+    private static Decision resolveForwardSeek(List<SkipOccurrence> occurrences, long basePositionMs,
+                                               long deltaMs, long durationMs) {
+        long targetMs = basePositionMs > Long.MAX_VALUE - deltaMs ? Long.MAX_VALUE : basePositionMs + deltaMs;
+        SkipOccurrence matched = null;
+        if (occurrences != null && !occurrences.isEmpty()) {
+            for (int step = 0; step <= occurrences.size(); step++) {
+                long nextTargetMs = targetMs;
+                SkipOccurrence stepMatch = null;
+                for (SkipOccurrence occurrence : occurrences) {
+                    if (!contains(occurrence, targetMs)) {
+                        continue;
+                    }
+                    if (occurrence.type == SkipRule.Type.FINISH) {
+                        return Decision.finish(occurrence);
+                    }
+                    if (occurrence.endMs > nextTargetMs) {
+                        nextTargetMs = occurrence.endMs;
+                        stepMatch = occurrence;
+                    }
+                }
+                if (stepMatch == null) {
+                    break;
+                }
+                targetMs = nextTargetMs;
+                matched = stepMatch;
+            }
+        }
+        if (durationMs > 0 && targetMs > durationMs) {
+            targetMs = durationMs;
+        }
+        return Decision.seekTo(targetMs, matched);
+    }
+
+    private static Decision resolveBackwardSeek(List<SkipOccurrence> occurrences, long basePositionMs,
+                                                long deltaMs) {
+        long jumpDistanceMs = deltaMs == Long.MIN_VALUE ? Long.MAX_VALUE : -deltaMs;
+        long targetMs = basePositionMs > jumpDistanceMs ? basePositionMs - jumpDistanceMs : 0;
+        SkipOccurrence matched = null;
+        if (occurrences != null && !occurrences.isEmpty()) {
+            for (int step = 0; step <= occurrences.size(); step++) {
+                long earliestStartMs = Long.MAX_VALUE;
+                SkipOccurrence stepMatch = null;
+                for (SkipOccurrence occurrence : occurrences) {
+                    if (contains(occurrence, targetMs) && occurrence.startMs < earliestStartMs) {
+                        earliestStartMs = occurrence.startMs;
+                        stepMatch = occurrence;
+                    }
+                }
+                if (stepMatch == null) {
+                    break;
+                }
+                matched = stepMatch;
+                long zoneStartMs = expandZoneStart(occurrences, earliestStartMs);
+                long nextTargetMs = zoneStartMs > jumpDistanceMs ? zoneStartMs - jumpDistanceMs : 0;
+                if (nextTargetMs >= targetMs) {
+                    break;
+                }
+                targetMs = nextTargetMs;
+            }
+        }
+        return Decision.seekTo(targetMs, matched);
+    }
+
+    private static long expandZoneStart(List<SkipOccurrence> occurrences, long zoneStartMs) {
+        long startMs = zoneStartMs;
+        boolean extended;
+        do {
+            extended = false;
+            for (SkipOccurrence occurrence : occurrences) {
+                boolean touches = occurrence.type == SkipRule.Type.FINISH
+                        || occurrence.endMs >= startMs;
+                if (touches && occurrence.startMs < startMs) {
+                    startMs = occurrence.startMs;
+                    extended = true;
+                }
+            }
+        } while (extended);
+        return startMs;
     }
 
     private static boolean shouldSuppressOnDiscovery(SkipOccurrence occurrence, long positionMs) {
